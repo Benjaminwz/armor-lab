@@ -88,10 +88,11 @@
   R3D.prototype.loadAssets = function () {
     const T = this.T; const L = new T.TextureLoader();
     let pending = 0; const done = () => { if (--pending <= 0) { this.assetsReady = true; this.needsScene = true; this.dirty = true; } };
+    const aniso = Math.min(8, this.renderer.capabilities.getMaxAnisotropy ? this.renderer.capabilities.getMaxAnisotropy() : 4);
     Object.entries(TEX).forEach(([k, url]) => {
       if (k === 'hdr') return;
       pending++;
-      L.load(url, tx => { tx.wrapS = tx.wrapT = T.RepeatWrapping; tx.anisotropy = 4; if (/D$/.test(k)) { tx.encoding = T.sRGBEncoding; tx.__enc = true; } tx.__shared = true; this.maps[k] = tx; done(); }, undefined, () => done());
+      L.load(url, tx => { tx.wrapS = tx.wrapT = T.RepeatWrapping; tx.anisotropy = aniso; if (/D$/.test(k)) { tx.encoding = T.sRGBEncoding; tx.__enc = true; } tx.__shared = true; this.maps[k] = tx; done(); }, undefined, () => done());
     });
     const useEnv = tx => { const pm = new T.PMREMGenerator(this.renderer); pm.compileEquirectangularShader(); this.scene.environment = pm.fromEquirectangular(tx).texture; tx.dispose(); pm.dispose(); this.hdrReady = true; this.dirty = true; };
     // 網頁版無法提供 .hdr 時，改用色調映射後的 PNG（同一張 CC0 全景）
@@ -284,11 +285,21 @@
     this.cutSpan = hz + 0.75; this.setCut(this.cutF != null ? this.cutF : 0);
     /** 同一幾何建兩個網格：實心（剖切面以下）＋半透明（以上） */
     const add2 = (geo, mS, mG, setup) => [[mS, true], [mG, false]].forEach(([m, solid]) => { const o = new T.Mesh(geo, m); setup(o); o.castShadow = solid; o.receiveShadow = true; g.add(o); });
-    this.barrel = null;
+    /** 細節零件材質：實心版（剖切面以下）＋半透明版 */
+    const pair = m => { m.side = T.DoubleSide; m.clippingPlanes = [CP.s]; return [m, ghost(m)]; };
+    /** 大量相同零件（百葉、履帶板等）：實心＋半透明兩組 InstancedMesh */
+    const addI = (geo, mS, mG, list) => [[mS, true], [mG, false]].forEach(([m, solid]) => {
+      if (!m) return;
+      const im = new T.InstancedMesh(geo, m, list.length); const M4 = new T.Matrix4(), Q = new T.Quaternion(), E3 = new T.Euler(), S3 = new T.Vector3(), P3 = new T.Vector3();
+      list.forEach((it, k) => { E3.set(it.rx || 0, it.ry || 0, it.rz || 0); Q.setFromEuler(E3); S3.set(it.sx || 1, it.sy || 1, it.sz || 1); P3.set(it.x, it.y, it.z); M4.compose(P3, Q, S3); im.setMatrixAt(k, M4); });
+      im.castShadow = solid; im.receiveShadow = true; g.add(im);
+    });
+    const C = { g, add2, addI, pair, ext, extG };
+    this.barrel = null; this.barrel2 = null;
     poly.forEach((p, i) => {
       const q = poly[(i + 1) % poly.length]; const ed = p.edge; if (ed.k === 'plate') return;
       const t = Math.max(ed.t, 0.02); const dx = q.x - p.x, dy = q.y - p.y; const L = Math.hypot(dx, dy);
-      const depth = 2 * (hz + t);
+      const depth = 2 * (hz + Math.min(t, 0.042)); // 只延伸到側板外緣：厚牆（如砲塔正面）不再從車側凸出
       const mx = (p.x + q.x) / 2 + ed.on[0] * t / 2, my = (p.y + q.y) / 2 + ed.on[1] * t / 2;
       const geo = scaleUV(new T.BoxGeometry(L + t * 0.6, t, depth), L / 1.2, depth / 1.2);
       const fl = ed.k === 'floor';
@@ -298,44 +309,27 @@
     const shp = new T.Shape(); h.outer.forEach((p, i) => i ? shp.lineTo(p.x, p.y) : shp.moveTo(p.x, p.y));
     const sideG = new T.ExtrudeGeometry(shp, { depth: 0.04, bevelEnabled: false });
     const uv = sideG.attributes.uv; for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) / 1.2, uv.getY(i) / 1.2);
-    [-hz - 0.042, hz + 0.002].forEach(z => add2(sideG, [inn, ext], [innG, extG], m => { m.position.z = z; }));
+    // 側板外側用車體漆，內側另貼一層內裝面（擠出體的兩個端面同屬一組材質，無法分開指定）
+    [-hz - 0.042, hz + 0.002].forEach(z => add2(sideG, ext, extG, m => { m.position.z = z; }));
+    const skinG = new T.ShapeGeometry(shp); scaleUV(skinG, 1 / 1.2, 1 / 1.2);
+    [-hz - 0.0012, hz + 0.0012].forEach(z => add2(skinG, inn, innG, m => { m.position.z = z; }));
     const fwI = poly.findIndex(p => p.k === 'fw'); const ex = h.ext || {};
     if (fwI >= 0 && ex.len) {
       const top = poly[fwI]; const nose = Math.min(...poly.map(p => p.x)); const xr = Math.max(top.x + 0.6, nose + ex.len * 0.97);
       add2(scaleUV(new T.BoxGeometry(xr - top.x, top.y + 0.05, 2 * (hz + 0.05)), 2, 2), ext, extG, m => { m.position.set((xr + top.x) / 2, (top.y + 0.05) / 2 - 0.03, 0); }); this.bayX = xr;
-      // 發動機艙蓋格柵
-      const gm = new T.MeshStandardMaterial({ color: 0x1c2018, roughness: 0.9, metalness: 0.4 });
-      for (let k = 0; k < 8; k++) { const r = new T.Mesh(new T.BoxGeometry(0.03, 0.012, 2 * hz * 0.7), gm); r.position.set(top.x + 0.4 + k * (xr - top.x - 0.8) / 8, top.y + 0.055, 0); g.add(r); }
+      this.buildDeck(C, top, xr);
     } else this.bayX = h.bounds.x1;
-    if (ex.track) {
-      const nose = Math.min(...poly.map(p => p.x)); const rear = this.bayX; const yc = -0.36, r = 0.3;
-      const tm = new T.MeshStandardMaterial({ color: 0x2a2d2f, roughness: 0.85, metalness: 0.5 });
-      const rub = new T.MeshStandardMaterial({ color: 0x151617, roughness: 0.95, metalness: 0 });
-      const n = Math.max(4, Math.round((rear - nose - 0.4) / 0.72));
-      [-1, 1].forEach(sd => {
-        const zc = sd * (hz + 0.28);
-        const wg = new T.CylinderGeometry(r * 0.86, r * 0.86, 0.11, 28); wg.rotateX(Math.PI / 2);
-        const tg = new T.CylinderGeometry(r * 0.92, r * 0.92, 0.1, 28); tg.rotateX(Math.PI / 2);
-        for (let i = 0; i < n; i++) {
-          const x = nose + 0.45 + (rear - nose - 0.75) * i / (n - 1);
-          [-0.07, 0.07].forEach(o => { const w = new T.Mesh(wg, tm); w.position.set(x, yc, zc + o); w.castShadow = true; g.add(w); const ty = new T.Mesh(tg, rub); ty.scale.set(1, 1, 0.25); ty.position.set(x, yc, zc + o + Math.sign(o) * 0.05); g.add(ty); });
-        }
-        // 履帶：上下兩段 + 履帶板紋
-        const tr = new T.Mesh(new T.BoxGeometry(rear - nose + 0.2, 0.06, 0.6), tm); tr.position.set((rear + nose) / 2, yc - r - 0.03, zc); tr.receiveShadow = true; tr.castShadow = true; g.add(tr);
-        const tr2 = tr.clone(); tr2.position.y = 0.02; g.add(tr2);
-        for (let x = nose - 0.05; x < rear + 0.1; x += 0.16) { const sh = new T.Mesh(new T.BoxGeometry(0.03, 0.02, 0.6), tm); sh.position.set(x, yc - r - 0.065, zc); g.add(sh); }
-        // 側裙
-        add2(scaleUV(new T.BoxGeometry(rear - nose, 0.45, 0.03), 4, 1), ext, extG, m => { m.position.set((rear + nose) / 2, 0.02, sd * (hz + 0.6)); });
-      });
-    }
-    if (ex.gun) {
-      const tf = poly.find(p => p.k === 'turret') || poly[1];
-      const x0 = ex.gun.fromFace ? h.B.x : tf.x + 0.1;
-      const bm = new T.MeshStandardMaterial({ color: 0x4a5340, roughness: 0.6, metalness: 0.5, map: this.maps.hullD || null });
-      const bg = new T.CylinderGeometry(ex.gun.cal * 0.55, ex.gun.cal * 1.1, ex.gun.len, 24); bg.rotateZ(Math.PI / 2);
-      const barrel = new T.Mesh(bg, bm); barrel.position.set(x0 - ex.gun.len / 2, ex.gun.y, ex.gun.fromFace ? -0.5 : 0); barrel.castShadow = true; g.add(barrel); this.barrel = barrel;
-      const ev = new T.Mesh(new T.CylinderGeometry(ex.gun.cal * 1.5, ex.gun.cal * 1.5, ex.gun.len * 0.18, 20), bm); ev.rotation.z = Math.PI / 2; ev.position.set(x0 - ex.gun.len * 0.55, ex.gun.y, barrel.position.z); g.add(ev); this.barrel2 = ev;
-    }
+    // 砲塔尾艙（車外隔離彈艙）：裝甲外殼＋頂部洩壓板接縫
+    (h.modules || []).filter(m => m.outside && m.stow === 'bustle').forEach(m => {
+      const t = 0.03, sx = m.max[0] - m.min[0] + 2 * t, sy = m.max[1] - m.min[1] + 2 * t, sz = m.max[2] - m.min[2] + 2 * t;
+      const cx = (m.min[0] + m.max[0]) / 2, cy = (m.min[1] + m.max[1]) / 2, cz = (m.min[2] + m.max[2]) / 2;
+      add2(scaleUV(new T.BoxGeometry(sx, sy, sz), sx / 1.2, sz / 1.2), ext, extG, o => o.position.set(cx, cy, cz));
+      const [sm, smG] = pair(new T.MeshStandardMaterial({ color: 0x151816, roughness: 0.9, metalness: 0.3 }));
+      for (let k = 1; k < 4; k++) add2(new T.BoxGeometry(sx * 0.92, 0.004, 0.012), sm, smG, o => o.position.set(cx, cy + sy / 2 + 0.002, cz - sz / 2 + k * sz / 4));
+      add2(new T.BoxGeometry(0.012, 0.004, sz * 0.92), sm, smG, o => o.position.set(cx, cy + sy / 2 + 0.002, cz));
+    });
+    if (ex.track) { this.buildRunningGear(C); this.buildTopDetails(C); }
+    if (ex.gun) this.buildGun(C);
     const lm = new T.LineBasicMaterial({ color: 0x46c1f0, transparent: true, opacity: 0.9 });
     const pts = []; [hz, -hz].forEach(z => poly.forEach((p, i) => { const q = poly[(i + 1) % poly.length]; pts.push(p.x, p.y, z, q.x, q.y, z); }));
     poly.forEach(p => pts.push(p.x, p.y, hz, p.x, p.y, -hz));
@@ -343,6 +337,208 @@
     this.hullLines = new T.LineSegments(lg, lm); this.hullLines.visible = false; this.world.add(this.hullLines);
     const b = h.bounds;
     this.clip = [new T.Plane(new T.Vector3(1, 0, 0), -b.x0), new T.Plane(new T.Vector3(-1, 0, 0), b.x1), new T.Plane(new T.Vector3(0, 1, 0), -b.y0), new T.Plane(new T.Vector3(0, -1, 0), b.y1), new T.Plane(new T.Vector3(0, 0, 1), hz), new T.Plane(new T.Vector3(0, 0, -1), hz)];
+  };
+  /* ----- 外觀細節：行走機構、引擎甲板、火砲、車頂設備（純外觀，不參與計算） ----- */
+  /** 合併多個幾何成一個非索引幾何（同材質零件合併後用一個 InstancedMesh 畫） */
+  function mergeGeos(list) {
+    const T = root.THREE; const pos = [], nor = [], uv = [];
+    list.forEach(g0 => {
+      const g = g0.index ? g0.toNonIndexed() : g0; const p = g.attributes.position.array, n = g.attributes.normal.array, u = g.attributes.uv ? g.attributes.uv.array : null;
+      for (let i = 0; i < p.length; i++) { pos.push(p[i]); nor.push(n[i]); }
+      for (let i = 0; i < p.length / 3; i++) uv.push(u ? u[i * 2] : 0, u ? u[i * 2 + 1] : 0);
+      if (g !== g0) g.dispose(); g0.dispose();
+    });
+    const out = new T.BufferGeometry();
+    out.setAttribute('position', new T.Float32BufferAttribute(pos, 3)); out.setAttribute('normal', new T.Float32BufferAttribute(nor, 3)); out.setAttribute('uv', new T.Float32BufferAttribute(uv, 2));
+    return out;
+  }
+  /** 平面點集的凸包（逆時針） */
+  function convexHull2(pts) {
+    const P = pts.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const cr = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    const lo = [], up = [];
+    for (const p of P) { while (lo.length >= 2 && cr(lo[lo.length - 2], lo[lo.length - 1], p) <= 0) lo.pop(); lo.push(p); }
+    for (let i = P.length - 1; i >= 0; i--) { const p = P[i]; while (up.length >= 2 && cr(up[up.length - 2], up[up.length - 1], p) <= 0) up.pop(); up.push(p); }
+    lo.pop(); up.pop(); return lo.concat(up);
+  }
+  /** 旋成體：輪廓為 [半徑, 軸向]（軸向遞增＝外法向朝外），旋轉軸沿 +z */
+  function latheZ(T, pts, seg) { const g = new T.LatheGeometry(pts.map(([r, a]) => new T.Vector2(Math.max(r, 0.0005), a)), seg || 32); g.rotateX(Math.PI / 2); return g; }
+  /** 車頂外表面：覆蓋 x 的最高一條朝上的車體邊 */
+  R3D.prototype.roofAt = function (x) {
+    const poly = this.sc.hull.poly; let best = null;
+    poly.forEach((p, i) => {
+      const q = poly[(i + 1) % poly.length], e = p.edge; if (e.k === 'plate' || e.on[1] < 0.9) return;
+      const x0 = Math.min(p.x, q.x), x1 = Math.max(p.x, q.x); if (x < x0 - 1e-6 || x > x1 + 1e-6) return;
+      const u = clamp((x - p.x) / ((q.x - p.x) || 1e-9), 0, 1); const y = p.y + (q.y - p.y) * u + e.t / e.on[1];
+      if (!best || y > best.y) best = { y, x0, x1, k: e.k };
+    });
+    return best;
+  };
+  /** 行走機構：雙輪負重輪（輪轂螺栓、橡膠輪緣）、誘導輪、主動輪齒盤、托帶輪、逐節履帶板（含履齒與導齒）、分段側裙、擋泥板與置物箱 */
+  R3D.prototype.buildRunningGear = function (C) {
+    const T = this.T, h = this.sc.hull, hz = h.D / 2;
+    const nose = Math.min(...h.poly.map(p => p.x)), rear = this.bayX, L = rear - nose;
+    const gy = -0.72, tT = 0.05, gh = 0.018, W = 0.58, off = tT / 2;
+    const xI = nose + 0.28, xS = rear - 0.22, rI = 0.25, rS = 0.27;
+    const n = Math.max(3, Math.round((L - 1.78) / 0.8) + 1);
+    const xa = xI + 0.62, xb = xS - 0.66, sp = (xb - xa) / (n - 1);
+    const r = clamp(sp * 0.46, 0.24, 0.34);
+    const yc = gy + gh + tT + r, yI = yc + 0.1, yS = yc + 0.13;
+    const paint = new T.MeshStandardMaterial({ color: 0x59624b, roughness: 0.72, metalness: 0.4 });
+    const rub = new T.MeshStandardMaterial({ color: 0x18191a, roughness: 0.93, metalness: 0 });
+    const steel = new T.MeshStandardMaterial({ color: 0x34373a, roughness: 0.62, metalness: 0.8, normalMap: this.maps.plateN || null });
+    // 負重輪：碟形輪盤＋加強肋＋輪轂與 8 顆螺栓（同一幾何，實例化）
+    const a = 0.065, rr = r - 0.045;
+    const wp = [latheZ(T, [[0, -a], [rr, -a], [rr, a - 0.01], [rr * 0.76, a - 0.01], [rr * 0.7, a + 0.008], [rr * 0.62, a + 0.008], [rr * 0.55, a - 0.012], [0.12, a - 0.004], [0.09, a + 0.014], [0.075, a + 0.032], [0, a + 0.032]], 36)];
+    for (let k = 0; k < 8; k++) { const b = new T.CylinderGeometry(0.011, 0.011, 0.02, 6); b.rotateX(Math.PI / 2); const an = k / 8 * Math.PI * 2; b.translate(Math.cos(an) * 0.1, Math.sin(an) * 0.1, a + 0.004); wp.push(b); }
+    const wheelG = mergeGeos(wp);
+    const tireG = latheZ(T, [[rr - 0.004, -a * 0.92], [r - 0.012, -a * 0.92], [r, -a * 0.6], [r, a * 0.6], [r - 0.012, a * 0.92], [rr - 0.004, a * 0.92]], 40);
+    // 主動輪：13 齒齒盤（含減重孔）＋輪轂
+    const gear = new T.Shape(), NT = 13, rO = rS + 0.04, rRt = rS - 0.012;
+    for (let k = 0; k < NT; k++) { const a0 = k / NT * Math.PI * 2, da = Math.PI * 2 / NT; [[rRt, 0], [rO, 0.32], [rO, 0.56], [rRt, 0.88]].forEach(([rq, f], j) => { const an = a0 + da * f, X = Math.cos(an) * rq, Y = Math.sin(an) * rq; if (k === 0 && j === 0) gear.moveTo(X, Y); else gear.lineTo(X, Y); }); }
+    gear.closePath();
+    for (let k = 0; k < 6; k++) { const an = k / 6 * Math.PI * 2, hp = new T.Path(); hp.absarc(Math.cos(an) * rS * 0.58, Math.sin(an) * rS * 0.58, rS * 0.14, 0, Math.PI * 2, true); gear.holes.push(hp); }
+    const gearG = new T.ExtrudeGeometry(gear, { depth: 0.035, bevelEnabled: false, curveSegments: 8 }); gearG.translate(0, 0, -0.0175);
+    const hubG = latheZ(T, [[0, -0.15], [0.12, -0.15], [0.12, 0.11], [0.08, 0.15], [0.05, 0.17], [0, 0.17]], 28);
+    const wheels = [], tires = [], gears = [], hubs = [];
+    const face = (sd, outward) => ((outward ? sd : -sd) > 0 ? 0 : Math.PI);
+    const yTop = x => lerp(yI + rI, yS + rS, (x - xI) / (xS - xI));
+    [-1, 1].forEach(sd => {
+      const zc = sd * (hz + 0.28);
+      const pairAt = (x, y, k, tire, kz) => [1, -1].forEach(o => { const it = { x, y, z: zc + sd * o * 0.095 * (kz || 1), ry: face(sd, o > 0), sx: k, sy: k, sz: kz || 1 }; wheels.push(it); if (tire) tires.push(it); });
+      for (let i = 0; i < n; i++) pairAt(xa + sp * i, yc, 1, true);
+      pairAt(xI, yI, rI / r, false);
+      const rR = 0.075; [...new Set([0, Math.floor((n - 2) / 2), n - 2])].forEach(j => { const x = xa + sp * (j + 0.5); pairAt(x, yTop(x) - rR - 0.004, rR / r, true, 0.8); });
+      [1, -1].forEach(o => gears.push({ x: xS, y: yS, z: zc + sd * o * 0.1, rz: 0.12 * sd }));
+      hubs.push({ x: xS, y: yS, z: zc, ry: face(sd, true) });
+    });
+    // 履帶：沿各輪外緣的凸包路徑逐節排列；導齒朝內、履齒朝外
+    const p0 = 0.152, lp = [new T.BoxGeometry(p0 * 0.84, tT, W)];
+    const gr = new T.BoxGeometry(0.034, gh, W * 0.94); gr.translate(0, -(tT / 2 + gh / 2), 0); lp.push(gr);
+    const pin = new T.CylinderGeometry(tT * 0.4, tT * 0.4, W + 0.05, 8); pin.rotateX(Math.PI / 2); pin.translate(p0 * 0.5, 0, 0); lp.push(pin);
+    const horn = new T.BoxGeometry(0.06, 0.06, 0.032); horn.translate(0, tT / 2 + 0.03, 0); lp.push(horn);
+    const linkG = mergeGeos(lp);
+    const circ = []; for (let i = 0; i < n; i++) circ.push([xa + sp * i, yc, r + off]); circ.push([xI, yI, rI + off], [xS, yS, rS + off]);
+    const sam = []; circ.forEach(([cx, cy, cr]) => { for (let k = 0; k < 72; k++) { const an = k / 72 * Math.PI * 2; sam.push([cx + Math.cos(an) * cr, cy + Math.sin(an) * cr]); } });
+    const loop = convexHull2(sam), cum = [0];
+    for (let k = 0; k < loop.length; k++) { const A = loop[k], B = loop[(k + 1) % loop.length]; cum.push(cum[k] + Math.hypot(B[0] - A[0], B[1] - A[1])); }
+    const tot = cum[loop.length], nl = Math.max(8, Math.round(tot / p0)), pitch = tot / nl;
+    const at = s => { s = ((s % tot) + tot) % tot; let k = 0; while (k < loop.length - 1 && cum[k + 1] < s) k++; const A = loop[k], B = loop[(k + 1) % loop.length], l = (cum[k + 1] - cum[k]) || 1e-9, u = (s - cum[k]) / l; return [A[0] + (B[0] - A[0]) * u, A[1] + (B[1] - A[1]) * u]; };
+    const links = [];
+    for (let k = 0; k < nl; k++) { const s = k * pitch, P = at(s), Pa = at(s - pitch / 2), Pb = at(s + pitch / 2); const rz = Math.atan2(Pb[1] - Pa[1], Pb[0] - Pa[0]); [-1, 1].forEach(sd => links.push({ x: P[0], y: P[1], z: sd * (hz + 0.28), rz, sx: pitch / p0 })); }
+    C.addI(wheelG, paint, null, wheels); C.addI(tireG, rub, null, tires); C.addI(gearG, steel, null, gears); C.addI(hubG, paint, null, hubs); C.addI(linkG, steel, null, links);
+    // 分段側裙、擋泥板、置物箱
+    const K = Math.max(3, Math.round(L / 1.15)), pw = L / K;
+    [-1, 1].forEach(sd => {
+      for (let k = 0; k < K; k++) C.add2(scaleUV(new T.BoxGeometry(pw - 0.014, 0.42, 0.025), pw / 1.2, 0.35), C.ext, C.extG, m => m.position.set(nose + pw * (k + 0.5), 0.035, sd * (hz + 0.6)));
+      C.add2(scaleUV(new T.BoxGeometry(L + 0.04, 0.02, 0.58), L / 1.2, 0.5), C.ext, C.extG, m => m.position.set(nose + L / 2, 0.256, sd * (hz + 0.33)));
+      [0.36, 0.5].forEach(f => C.add2(scaleUV(new T.BoxGeometry(0.62, 0.26, 0.44), 0.5, 0.25), C.ext, C.extG, m => m.position.set(nose + L * f, 0.396, sd * (hz + 0.33))));
+    });
+  };
+  /** 引擎甲板：散熱百葉（斜置葉片）、檢修蓋板與吊環；車尾尾燈與排氣口 */
+  R3D.prototype.buildDeck = function (C, top, xr) {
+    const T = this.T, hz = this.sc.hull.D / 2, y = top.y + 0.02;
+    const [dm, dmG] = C.pair(new T.MeshStandardMaterial({ color: 0x1b1f1b, roughness: 0.85, metalness: 0.5 }));
+    const x0 = top.x + 0.22, x1 = xr - 0.3;
+    if (x1 - x0 > 0.5) {
+      const pw = hz * 0.76;
+      [-1, 1].forEach(sd => {
+        const zc = sd * hz * 0.46;
+        C.add2(new T.BoxGeometry(x1 - x0 - 0.04, 0.004, pw - 0.04), dm, dmG, m => m.position.set((x0 + x1) / 2, y + 0.002, zc));
+        [zc - pw / 2, zc + pw / 2].forEach(z => C.add2(new T.BoxGeometry(x1 - x0, 0.035, 0.04), C.ext, C.extG, m => m.position.set((x0 + x1) / 2, y + 0.0175, z)));
+        [x0, x1].forEach(x => C.add2(new T.BoxGeometry(0.04, 0.035, pw), C.ext, C.extG, m => m.position.set(x, y + 0.0175, zc)));
+        const N = Math.max(4, Math.floor((x1 - x0 - 0.06) / 0.055)), list = [];
+        for (let k = 0; k < N; k++) list.push({ x: x0 + 0.04 + k * (x1 - x0 - 0.08) / (N - 1), y: y + 0.016, z: zc, rz: 0.6 });
+        C.addI(new T.BoxGeometry(0.05, 0.006, pw - 0.04), dm, dmG, list);
+      });
+      C.add2(new T.BoxGeometry(x1 - x0, 0.016, hz * 0.1), C.ext, C.extG, m => m.position.set((x0 + x1) / 2, y + 0.008, 0));
+      [x0 + 0.1, x1 - 0.1].forEach(x => C.add2(new T.TorusGeometry(0.035, 0.008, 6, 14, Math.PI), dm, dmG, m => m.position.set(x, y + 0.016, 0)));
+    }
+    const [red, redG] = C.pair(new T.MeshStandardMaterial({ color: 0x7a1a12, emissive: 0x9a1408, emissiveIntensity: 0.6, roughness: 0.3, metalness: 0.1 }));
+    [-1, 1].forEach(sd => C.add2(new T.BoxGeometry(0.025, 0.06, 0.1), red, redG, m => m.position.set(xr + 0.0125, top.y - 0.07, sd * (hz - 0.12))));
+    C.add2(new T.BoxGeometry(0.03, 0.2, 0.62), dm, dmG, m => m.position.set(xr + 0.015, top.y * 0.58, -hz * 0.42));
+    for (let k = 0; k < 4; k++) C.add2(new T.BoxGeometry(0.04, 0.012, 0.6), C.ext, C.extG, m => m.position.set(xr + 0.03, top.y * 0.58 - 0.075 + k * 0.05, -hz * 0.42));
+  };
+  /** 火砲：旋成外形（防盾環、熱護套接縫、抽煙器、砲口、砲膛），大口徑加砲口校正器與同軸機槍，機砲加砲口制退器 */
+  R3D.prototype.buildGun = function (C) {
+    const T = this.T, h = this.sc.hull, gun = h.ext.gun, poly = h.poly;
+    const tf = poly.find(p => p.k === 'turret') || poly[1];
+    const x0 = gun.fromFace ? h.B.x : tf.x + 0.1, cal = gun.cal, L = gun.len, big = cal >= 0.07;
+    const G = new T.Group(); G.position.set(x0, gun.y, gun.fromFace ? -0.5 : 0); C.g.add(G); this.barrel = G;
+    const bm = new T.MeshStandardMaterial({ color: 0x4a5340, roughness: 0.6, metalness: 0.5, side: T.DoubleSide });
+    const dk = new T.MeshStandardMaterial({ color: 0x1a1c1e, roughness: 0.5, metalness: 0.7 });
+    const Rb = cal * (big ? 0.98 : 1.3), Rm = cal * (big ? 0.8 : 1.05), rb = cal / 2;
+    const R = u => Rb + (Rm - Rb) * Math.pow(clamp(u / L, 0, 1), 0.8);
+    const pts = [[0, -0.02], [Rb * 1.7, -0.02], [Rb * 1.7, 0.16], [Rb * 1.3, 0.22], [R(0.26), 0.26]];
+    const feat = [];
+    if (big) {
+      [0.14, 0.27, 0.68, 0.82].forEach(f => { const u = f * L; feat.push([u - 0.02, R(u - 0.02)], [u - 0.012, R(u) + 0.011], [u + 0.012, R(u) + 0.011], [u + 0.02, R(u + 0.02)]); });
+      const f0 = 0.4 * L, f1 = 0.56 * L, Rf = Math.max(cal * 1.45, R(f0) + 0.035);
+      feat.push([f0, R(f0)], [f0 + 0.1, Rf], [f1 - 0.06, Rf], [f1, R(f1)]);
+    }
+    feat.sort((p, q) => p[0] - q[0]).forEach(([u, rr]) => { if (u > 0.27 && u < L - 0.22) pts.push([rr, u]); });
+    if (big) pts.push([R(L - 0.04), L - 0.04], [Rm + 0.01, L - 0.035], [Rm + 0.01, L]);
+    else pts.push([R(L - 0.2), L - 0.2], [Rm * 1.3, L - 0.19], [Rm * 1.3, L]);
+    pts.push([rb, L], [rb, L - 0.4], [0, L - 0.4]);
+    const lg = new T.LatheGeometry(pts.map(([r, u]) => new T.Vector2(Math.max(r, 0.0005), u)), 32); lg.rotateZ(Math.PI / 2);
+    const bar = new T.Mesh(lg, bm); bar.castShadow = true; bar.receiveShadow = true; G.add(bar);
+    if (big) {
+      const mrs = new T.Mesh(new T.BoxGeometry(0.09, 0.035, 0.05), dk); mrs.position.set(-(L - 0.1), R(L - 0.1) + 0.02, 0); G.add(mrs);
+      const cx = new T.Mesh(new T.CylinderGeometry(0.018, 0.022, 0.2, 10), dk); cx.rotation.z = Math.PI / 2; cx.position.set(-0.12, -0.02, Rb * 1.7 + 0.12); G.add(cx);
+    } else {
+      for (let k = 0; k < 3; k++) [-1, 1].forEach(sd => { const s = new T.Mesh(new T.BoxGeometry(0.03, 0.02, 0.02), dk); s.position.set(-(L - 0.04 - k * 0.05), 0, sd * Rm * 1.3); G.add(s); });
+    }
+  };
+  /** 車頂設備：車長塔（含潛望鏡）、艙蓋與鉸鏈、駕駛潛望鏡、砲手瞄準鏡頭、煙霧彈發射器、天線、通風器、頭燈、拖鉤 */
+  R3D.prototype.buildTopDetails = function (C) {
+    const T = this.T, h = this.sc.hull, hz = h.D / 2, poly = h.poly;
+    const [dm, dmG] = C.pair(new T.MeshStandardMaterial({ color: 0x24282a, roughness: 0.7, metalness: 0.6 }));
+    const [gl, glG] = C.pair(new T.MeshStandardMaterial({ color: 0x0c161d, roughness: 0.06, metalness: 0.9 }));
+    const [lens, lensG] = C.pair(new T.MeshStandardMaterial({ color: 0xf6eedc, emissive: 0xffe2b0, emissiveIntensity: 0.3, roughness: 0.12, metalness: 0.1 }));
+    const P = C.ext, PG = C.extG;
+    const cyl = (r, hh, seg) => new T.CylinderGeometry(r, r, hh, seg || 20);
+    const put = (geo, mS, mG, x, y, z, rx, ry, rz) => C.add2(geo, mS, mG, m => { m.position.set(x, y, z); m.rotation.set(rx || 0, ry || 0, rz || 0); });
+    (h.crew || []).forEach(cr => {
+      const R0 = this.roofAt(cr.x); if (!R0 || R0.x1 - R0.x0 < 0.5) return;
+      const x = clamp(cr.x, R0.x0 + 0.27, R0.x1 - 0.27), z = clamp(cr.z || 0, -(hz - 0.34), hz - 0.34); const RX = this.roofAt(x); if (!RX) return; const y = RX.y;
+      if (cr.role === 'commander') {
+        put(cyl(0.31, 0.15, 30), P, PG, x, y + 0.075, z);
+        put(cyl(0.25, 0.035, 26), P, PG, x + 0.02, y + 0.168, z);
+        for (let k = 0; k < 6; k++) { const an = k / 6 * Math.PI * 2 + Math.PI; put(new T.BoxGeometry(0.06, 0.06, 0.1), gl, glG, x + Math.cos(an) * 0.3, y + 0.1, z + Math.sin(an) * 0.3, 0, -an, 0); }
+        put(cyl(0.024, 0.14, 10), dm, dmG, x + 0.25, y + 0.17, z, Math.PI / 2);
+      } else if (cr.role === 'gunner') {
+        put(new T.BoxGeometry(0.36, 0.24, 0.3), P, PG, x - 0.12, y + 0.12, z);
+        put(new T.BoxGeometry(0.02, 0.15, 0.22), gl, glG, x - 0.305, y + 0.14, z);
+        put(new T.BoxGeometry(0.06, 0.02, 0.32), P, PG, x - 0.33, y + 0.235, z);
+      } else {
+        put(cyl(0.25, 0.04, 28), P, PG, x, y + 0.02, z);
+        put(new T.TorusGeometry(0.06, 0.009, 6, 12, Math.PI), dm, dmG, x - 0.08, y + 0.04, z);
+        put(cyl(0.022, 0.16, 10), dm, dmG, x + 0.24, y + 0.03, z, Math.PI / 2);
+        if (cr.role === 'driver') { const dx = Math.min(0.32, x - R0.x0 - 0.05); [-0.15, 0, 0.15].forEach(dz => put(new T.BoxGeometry(0.07, 0.07, 0.12), gl, glG, x - dx, y + 0.035, z + dz)); }
+      }
+    });
+    // 砲塔頂：前緣兩側煙霧彈發射器、後緣天線、通風器、風速感測桿
+    const tops = []; poly.forEach((p, i) => { const q = poly[(i + 1) % poly.length], e = p.edge; if (e.k === 'turret' && e.on[1] > 0.9) tops.push({ x0: Math.min(p.x, q.x), x1: Math.max(p.x, q.x), y: Math.max(p.y, q.y) + e.t / e.on[1] }); });
+    const tr = tops.sort((p, q) => q.y - p.y)[0];
+    if (tr && tr.x1 - tr.x0 > 0.8) {
+      [-1, 1].forEach(sd => {
+        put(new T.BoxGeometry(0.38, 0.05, 0.12), P, PG, tr.x0 + 0.26, tr.y + 0.025, sd * (hz - 0.1));
+        for (let k = 0; k < 4; k++) put(cyl(0.036, 0.2, 12), dm, dmG, tr.x0 + 0.13 + k * 0.088, tr.y + 0.1, sd * (hz - 0.1), sd * 0.25, 0, Math.PI / 2 - 0.6);
+        put(cyl(0.035, 0.07, 12), dm, dmG, tr.x1 - 0.2, tr.y + 0.035, sd * (hz - 0.2));
+        put(new T.CylinderGeometry(0.003, 0.006, 1.5, 6), dm, dmG, tr.x1 - 0.2, tr.y + 0.82, sd * (hz - 0.2));
+      });
+      put(cyl(0.11, 0.06, 18), dm, dmG, tr.x1 - 0.45, tr.y + 0.03, 0);
+      put(new T.CylinderGeometry(0.008, 0.008, 0.3, 6), dm, dmG, tr.x1 - 0.32, tr.y + 0.15, -0.12);
+    }
+    // 車首頭燈與拖鉤
+    const B = h.B, A = h.A, RB = this.roofAt(B.x + 0.18);
+    if (RB && RB.y < 1.4) [-1, 1].forEach(sd => {
+      const x = B.x + 0.17, y = RB.y + 0.075, z = sd * (hz - 0.2);
+      put(cyl(0.065, 0.11, 18), dm, dmG, x, y, z, 0, 0, Math.PI / 2);
+      put(cyl(0.056, 0.012, 18), lens, lensG, x - 0.058, y, z, 0, 0, Math.PI / 2);
+      put(new T.BoxGeometry(0.05, 0.08, 0.03), dm, dmG, x + 0.02, y - 0.055, z);
+    });
+    if (A.y < 0.8) [-1, 1].forEach(sd => put(new T.TorusGeometry(0.055, 0.017, 8, 16), dm, dmG, A.x - 0.05, Math.max(A.y - 0.06, 0.08), sd * (hz - 0.35), 0, Math.PI / 2, 0));
   };
   /* ----- 裝甲層：可變形網格（彈孔、入口唇、背面隆起、花瓣狀撕裂、彈坑內壁） -----
      變形量全部取自材料場 ArmorField 的物理量：每層彈坑半徑（空腔膨脹 / Szendrei–Held）、
@@ -423,7 +619,9 @@
       // 彈坑內壁（沿彈道的錐管，於彈道群組中）
       const tube = new T.Mesh(new T.CylinderGeometry(1, 1, 1, 28, 1, true), new T.MeshStandardMaterial({ color: 0x2a2420, roughness: 0.55, metalness: 0.7, side: T.DoubleSide, emissive: 0x000000, clippingPlanes: [farPlane] }));
       tube.rotation.z = -Math.PI / 2; tube.visible = false; this.shotIn.add(tube); P.tube = tube;
-      // 剖切面（z = 0）以剖面線顯示
+      // 剖切面封蓋：實心半邊在剖切面上的斷面，以材料剖面線顯示（彈坑在斷面上挖空，由 updateCaps 依剖切位置重建）
+      cut.side = T.DoubleSide;
+      P.cap = new T.Mesh(new T.BufferGeometry(), cut); P.cap.visible = false; P.cap.receiveShadow = true; piv.add(P.cap);
       this.plates.push(P);
       this.slabs.push({ s, obj: piv, base: piv.position.clone(), plate: P, mats: [side, sideG] });
     });
@@ -513,7 +711,38 @@
         P.tube.geometry = tg; P.tube.rotation.set(0, 0, 0); P.tube.position.set(0, 0, 0);
         const hot = Math.max(0, Math.min(1, ((F.maxT || 20) - 550) / 900));
         P.tube.material.emissive.setRGB(hot * 0.35, hot * 0.1, hot * 0.02);
-      } else P.tube.visible = false;
+        P.capSt = { perf, r1, r2, dEnd };
+      } else { P.tube.visible = false; P.capSt = null; }
+    });
+  };
+  /** 剖切面封蓋：依目前剖切位置 c 與彈坑狀態，重建每層板的斷面（未侵徹＝整塊；侵徹中＝前緣缺口；貫穿＝上下兩塊） */
+  R3D.prototype.updateCaps = function () {
+    if (!this.plates) return;
+    const T = this.T, c = (this.cutF || 0) * (this.cutSpan || 2.5);
+    this.plates.forEach(P => {
+      const cap = P.cap; if (!cap) return;
+      const vis = !this.xray && Math.abs(c) < P.hz - 0.003; cap.visible = vis; if (!vis) return;
+      const st = P.capSt;
+      const key = c.toFixed(4) + '|' + (st ? [st.perf ? 1 : 0, st.r1.toFixed(4), st.r2.toFixed(4), st.dEnd.toFixed(4)].join('|') : '-');
+      if (P.capKey === key) return; P.capKey = key;
+      const s = P.s, th = P.th, tn = Math.tan(th), piv = P.piv, ct = Math.cos(th), sn = Math.sin(th);
+      const toL = (px, py) => { const dx = px - piv.position.x, dy = py - piv.position.y; return [dx * ct - dy * sn, dx * sn + dy * ct]; };
+      const x0 = -P.tN / 2, x1 = P.tN / 2, y0 = -P.len / 2, y1 = P.len / 2;
+      const shapes = []; const mk = pts => { const sh = new T.Shape(); pts.forEach(([x, y], i) => (i ? sh.lineTo(x, y) : sh.moveTo(x, y))); shapes.push(sh); };
+      if (st && Math.abs(c) < st.r1) {
+        const h1 = Math.sqrt(st.r1 * st.r1 - c * c), h2 = st.r2 > Math.abs(c) ? Math.sqrt(st.r2 * st.r2 - c * c) : 0;
+        const ex = y => (st.perf ? s.p1 + y * tn : Math.max(st.dEnd + y * tn, s.p0 + y * tn + 0.0005));
+        const F1 = toL(s.p0 - h1 * tn, -h1)[1], F2 = toL(s.p0 + h1 * tn, h1)[1];
+        const B1 = toL(ex(-h2), -h2), B2 = toL(ex(h2), h2);
+        if (st.perf) { mk([[x0, y0], [x1, y0], [x1, B1[1]], [x0, F1]]); mk([[x0, F2], [x1, B2[1]], [x1, y1], [x0, y1]]); }
+        else {
+          const pts = [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, F2], [clamp(B2[0], x0 + 1e-4, x1 - 1e-4), B2[1]]];
+          if (h2 > 1e-5) pts.push([clamp(B1[0], x0 + 1e-4, x1 - 1e-4), B1[1]]);
+          pts.push([x0, F1]); mk(pts);
+        }
+      } else mk([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]);
+      const geo = new T.ShapeGeometry(shapes); scaleUV(geo, 20, 20);
+      cap.geometry.dispose(); cap.geometry = geo; cap.position.z = c;
     });
   };
   /* ----- 車內模組 ----- */
@@ -521,35 +750,11 @@
     const T = this.T, sc = this.sc, hz = sc.hull.D / 2;
     const mods = sc.beh ? sc.beh.modules : sc.hull.modules;
     this.mods = [];
-    const brass = new T.MeshStandardMaterial({ color: 0xb8913f, roughness: 0.32, metalness: 0.9 });
-    const tipM = new T.MeshStandardMaterial({ color: 0x3a3f36, roughness: 0.6, metalness: 0.4 });
     mods.forEach((m, i) => {
       const g = new T.Group(); const sx = m.max[0] - m.min[0], sy = m.max[1] - m.min[1], sz = m.max[2] - m.min[2];
       g.position.set((m.min[0] + m.max[0]) / 2, (m.min[1] + m.max[1]) / 2, (m.min[2] + m.max[2]) / 2);
       const K = root.Hull.KIND[m.kind] || {};
-      let body;
-      if (m.kind === 'ammo') {
-        // 彈藥：一排排的彈體（橫置）
-        const d = m.stow === 'mg' ? 0.06 : 0.13; const nx = Math.max(1, Math.floor(sx / (d * 1.12))), ny = Math.max(1, Math.floor(sy / (d * 1.12)));
-        const len = Math.min(sz * 0.92, m.stow === 'mg' ? 0.3 : 0.9);
-        const cg = new T.CylinderGeometry(d / 2, d / 2, len * 0.72, 14); cg.rotateX(Math.PI / 2);
-        const tg = new T.CylinderGeometry(d * 0.18, d / 2, len * 0.28, 14); tg.rotateX(Math.PI / 2); tg.translate(0, 0, len * 0.5);
-        const im = new T.InstancedMesh(cg, brass, nx * ny), it = new T.InstancedMesh(tg, tipM, nx * ny); const mm = new T.Matrix4(); let k = 0;
-        for (let a = 0; a < nx; a++) for (let b = 0; b < ny; b++) { mm.makeTranslation(-sx / 2 + (a + 0.5) * sx / nx, -sy / 2 + (b + 0.5) * sy / ny, -len * 0.14); im.setMatrixAt(k, mm); it.setMatrixAt(k, mm); k++; }
-        im.castShadow = it.castShadow = true; g.add(im); g.add(it);
-        const rack = new T.Mesh(new T.BoxGeometry(sx, sy, sz), new T.MeshStandardMaterial({ color: 0x3d4434, roughness: 0.8, metalness: 0.3, transparent: true, opacity: 0.25, depthWrite: false })); g.add(rack); body = rack;
-      } else {
-        let col = K.color || '#777777'; let mt = { roughness: 0.7, metalness: 0.4 };
-        if (m.kind === 'fuel') { col = '#4f5a3f'; mt = { roughness: 0.6, metalness: 0.5 }; }
-        if (m.kind === 'engine' || m.kind === 'trans') { col = '#3a3f44'; mt = { roughness: 0.55, metalness: 0.7 }; }
-        if (m.kind === 'gun') { col = '#6c747c'; mt = { roughness: 0.35, metalness: 0.9 }; }
-        if (m.kind === 'elec' || m.kind === 'optic') { col = '#2f3a33'; }
-        body = new T.Mesh(new T.BoxGeometry(sx, sy, sz), new T.MeshStandardMaterial(Object.assign({ color: col }, mt)));
-        body.castShadow = true; body.receiveShadow = true; g.add(body);
-        if (m.kind === 'gun') { const rc = new T.CylinderGeometry(sy * 0.3, sy * 0.3, sx * 1.15, 18); rc.rotateZ(Math.PI / 2); const c = new T.Mesh(rc, body.material); g.add(c); }
-        if (m.kind === 'engine') { for (let j = 0; j < 6; j++) { const c = new T.Mesh(new T.CylinderGeometry(0.06, 0.06, 0.12, 12), body.material); c.position.set(-sx / 2 + (j + 0.5) * sx / 6, sy / 2 + 0.05, 0); g.add(c); } }
-        if (m.kind === 'elec') { const scr = new T.Mesh(new T.PlaneGeometry(sx * 0.6, sy * 0.4), new T.MeshBasicMaterial({ color: 0x3fd07a })); scr.position.set(0, 0, sz / 2 + 0.002); g.add(scr); }
-      }
+      const body = m.kind === 'ammo' ? this.buildAmmoRack(m, g, sx, sy, sz) : this.buildModuleBody(m, g, sx, sy, sz, K);
       const edges = new T.LineSegments(new T.EdgesGeometry(new T.BoxGeometry(sx, sy, sz)), new T.LineBasicMaterial({ color: 0x7f9db3, transparent: true, opacity: 0.9 }));
       edges.visible = false; g.add(edges);
       const xb = new T.Mesh(new T.BoxGeometry(sx, sy, sz), new T.MeshBasicMaterial({ color: 0x7f9db3, transparent: true, opacity: 0.12, depthWrite: false }));
@@ -557,13 +762,137 @@
       this.world.add(g); this.mods.push({ m, g, edges, xb, body });
     });
   };
+  /** 模組內零件的小工具：加一個網格到群組（局部座標以模組中心為原點） */
+  function modKit(T, g) {
+    const add = (geo, mt, x, y, z, rx, ry, rz) => { const o = new T.Mesh(geo, mt); o.position.set(x, y, z); o.rotation.set(rx || 0, ry || 0, rz || 0); o.castShadow = true; o.receiveShadow = true; g.add(o); return o; };
+    const mat = (c, ro, me, extra) => new T.MeshStandardMaterial(Object.assign({ color: c, roughness: ro, metalness: me }, extra || {}));
+    const box = (a, b, c) => new T.BoxGeometry(a, b, c);
+    const cyl = (r, hh, seg) => new T.CylinderGeometry(r, r, hh, seg || 16);
+    const inst = (geo, mt, list) => {
+      const im = new T.InstancedMesh(geo, mt, list.length); const M4 = new T.Matrix4(), Q = new T.Quaternion(), E3 = new T.Euler(), V3 = new T.Vector3(), S1 = new T.Vector3(1, 1, 1);
+      list.forEach((it, k) => { E3.set(0, it.ry || 0, 0); Q.setFromEuler(E3); V3.set(it.x, it.y, it.z); M4.compose(V3, Q, S1); im.setMatrixAt(k, M4); });
+      im.castShadow = true; im.receiveShadow = true; g.add(im); return im;
+    };
+    return { add, mat, box, cyl, inst };
+  }
+  /** 彈藥：自動裝填轉盤（下層彈丸、上層裝藥徑向排列）、機砲彈藥箱、一般彈架（立柱、隔板、固定帶） */
+  R3D.prototype.buildAmmoRack = function (m, g, sx, sy, sz) {
+    const T = this.T, { add, mat, box, cyl, inst } = modKit(T, g);
+    const frameM = mat(0x3a4136, 0.65, 0.55);
+    if (m.stow === 'carousel') {
+      const R = Math.min(sx, sz) / 2 - 0.02, rIn = Math.min(0.22, R * 0.25), Lr = R - rIn, d = Math.min(0.125, (sy - 0.03) / 2), N = 22;
+      const base = add(cyl(R, 0.02, 48), frameM, 0, -sy / 2 + 0.01, 0);
+      add(cyl(rIn * 0.9, sy * 0.9, 24), frameM, 0, 0, 0);
+      const body = new T.CylinderGeometry(d / 2, d / 2, Lr * 0.72, 12); body.rotateZ(Math.PI / 2); body.translate(Lr * 0.14, 0, 0);
+      const nose = new T.ConeGeometry(d / 2, Lr * 0.26, 12); nose.rotateZ(Math.PI / 2); nose.translate(-Lr * 0.36, 0, 0);
+      const chg = new T.CylinderGeometry(d / 2 * 0.95, d / 2 * 0.95, Lr * 0.9, 12); chg.rotateZ(Math.PI / 2);
+      const lp = [], lc = [];
+      for (let k = 0; k < N; k++) { const an = k / N * Math.PI * 2, rc = rIn + Lr / 2, x = Math.cos(an) * rc, z = Math.sin(an) * rc; lp.push({ x, y: -sy / 2 + 0.02 + d / 2, z, ry: -an }); lc.push({ x, y: -sy / 2 + 0.02 + d * 1.5, z, ry: -an }); }
+      inst(mergeGeos([body, nose]), mat(0x2c312b, 0.55, 0.6), lp); inst(chg, mat(0x9c8550, 0.75, 0.1), lc);
+      return base;
+    }
+    if (m.stow === 'mg') {
+      const ch = Math.min(0.18, sy * 0.9), nx = Math.max(1, Math.floor(sx / 0.13)), ny = Math.max(1, Math.floor(sy / (ch + 0.02))), nz = Math.max(1, Math.floor(sz / 0.32)), list = [];
+      for (let a = 0; a < nx; a++) for (let b = 0; b < ny; b++) for (let c = 0; c < nz; c++) list.push({ x: -sx / 2 + (a + 0.5) * sx / nx, y: -sy / 2 + ch / 2 + b * (ch + 0.02), z: -sz / 2 + (c + 0.5) * sz / nz });
+      const can = mergeGeos([box(0.11, ch, 0.3), (() => { const l = box(0.115, 0.02, 0.305); l.translate(0, ch / 2 - 0.01, 0); return l; })(), (() => { const hd = new T.TorusGeometry(0.035, 0.006, 6, 10, Math.PI); hd.translate(0, ch / 2, 0); hd.rotateY(Math.PI / 2); return hd; })()]);
+      return inst(can, mat(0x4d5536, 0.7, 0.35), list);
+    }
+    const d = 0.13, nx = Math.max(1, Math.floor(sx / (d * 1.12))), ny = Math.max(1, Math.floor(sy / (d * 1.12))), len = Math.min(sz * 0.92, 0.9);
+    const cg = new T.CylinderGeometry(d / 2, d / 2, len * 0.72, 14); cg.rotateX(Math.PI / 2);
+    const tg = new T.CylinderGeometry(d * 0.18, d / 2, len * 0.28, 14); tg.rotateX(Math.PI / 2); tg.translate(0, 0, len * 0.5);
+    const list = []; for (let a = 0; a < nx; a++) for (let b = 0; b < ny; b++) list.push({ x: -sx / 2 + (a + 0.5) * sx / nx, y: -sy / 2 + (b + 0.5) * sy / ny, z: -len * 0.14 });
+    inst(cg, mat(0xb8913f, 0.32, 0.9), list); inst(tg, mat(0x3a3f36, 0.6, 0.4), list);
+    let body = null;
+    [-1, 1].forEach(a => [-1, 1].forEach(c => { const o = add(box(0.025, sy, 0.025), frameM, a * (sx / 2 - 0.0125), 0, c * (sz / 2 - 0.0125)); body = body || o; }));
+    for (let b = 0; b <= ny; b++) [-1, 1].forEach(c => add(box(sx, 0.012, 0.025), frameM, 0, -sy / 2 + b * sy / ny, c * (sz / 2 - 0.0125)));
+    [-0.25, 0.25].forEach(f => add(box(sx, 0.008, 0.03), mat(0x2a2a24, 0.85, 0.1), 0, sy / 2 - 0.004, f * sz));
+    return body;
+  };
+  /** 其他模組：燃料箱（束帶、加油口、油管）、V 型發動機（汽缸組、氣門蓋、排氣歧管、增壓器、風扇）、傳動箱（側減速器）、砲尾（砲閂、駐退復進機）、電子設備面板、液壓泵、瞄準鏡 */
+  R3D.prototype.buildModuleBody = function (m, g, sx, sy, sz, K) {
+    const T = this.T, k = m.kind, { add, mat, box, cyl } = modKit(T, g);
+    const dark = mat(0x1d2123, 0.6, 0.6), pipe = mat(0x8c918d, 0.35, 0.85);
+    const inward = g.position.z > 0 ? -1 : 1;
+    if (k === 'fuel') {
+      const b = add(box(sx - 0.02, sy - 0.02, sz - 0.02), mat(0x4f5a3f, 0.6, 0.5), 0, -0.01, 0);
+      [-0.28, 0.28].forEach(f => add(box(0.03, sy, sz), dark, sx * f, -0.005, 0));
+      add(cyl(0.05, 0.035, 18), dark, sx * 0.25, sy / 2 - 0.01, sz * 0.2);
+      add(cyl(0.012, sx * 0.9, 8), pipe, 0, -sy / 2 + 0.05, inward * sz / 2, 0, 0, Math.PI / 2);
+      return b;
+    }
+    if (k === 'engine') {
+      const M0 = mat(0x3a3f44, 0.55, 0.7), M1 = mat(0x2c3034, 0.5, 0.75), ch = sy * 0.5;
+      const b = add(box(sx * 0.92, ch, sz * 0.62), M0, 0, -sy / 2 + ch / 2, 0);
+      const bh = sy * 0.34, bw = sz * 0.26, th = 0.42;
+      [-1, 1].forEach(sd => {
+        const yB = -sy / 2 + ch + bh * 0.42, zB = sd * sz * 0.19, uy = Math.cos(th), uz = sd * Math.sin(th);
+        add(box(sx * 0.82, bh, bw), M0, -sx * 0.02, yB, zB, sd * th);
+        add(box(sx * 0.78, 0.04, bw * 0.8), M1, -sx * 0.02, yB + uy * (bh / 2 + 0.02), zB + uz * (bh / 2 + 0.02), sd * th);
+        for (let j = 0; j < 6; j++) add(box(0.012, 0.012, bw * 0.7), dark, -sx * 0.36 + j * sx * 0.13, yB + uy * (bh / 2 + 0.046), zB + uz * (bh / 2 + 0.046), sd * th);
+        const so = bw / 2 + 0.04; add(cyl(0.035, sx * 0.78, 12), pipe, -sx * 0.02, yB - Math.sin(th) * so, zB + sd * Math.cos(th) * so, 0, 0, Math.PI / 2);
+        add(cyl(sy * 0.1, sy * 0.12, 18), M1, sx * 0.42, yB - Math.sin(th) * so, zB + sd * Math.cos(th) * so, Math.PI / 2);
+        const fx = sx * 0.3, fz = sd * sz * 0.3, fy = sy / 2 - 0.03;
+        add(new T.TorusGeometry(sz * 0.12, 0.015, 8, 28), dark, fx, fy, fz, Math.PI / 2);
+        for (let j = 0; j < 7; j++) { const an = j / 7 * Math.PI * 2; add(box(sz * 0.11, 0.008, 0.035), dark, fx + Math.cos(an) * sz * 0.055, fy, fz + Math.sin(an) * sz * 0.055, 0, -an, 0.4); }
+      });
+      return b;
+    }
+    if (k === 'trans') {
+      const M0 = mat(0x3c4247, 0.55, 0.7);
+      const b = add(box(sx * 0.7, sy * 0.78, sz * 0.62), M0, 0, -sy * 0.11, 0);
+      [-1, 1].forEach(sd => { add(cyl(sy * 0.32, sz * 0.18, 24), M0, 0, -sy * 0.06, sd * (sz / 2 - sz * 0.09), Math.PI / 2); add(cyl(sy * 0.2, 0.04, 20), dark, 0, -sy * 0.06, sd * (sz / 2 - 0.01), Math.PI / 2); });
+      for (let j = 0; j < 4; j++) add(box(0.02, sy * 0.8, sz * 0.64), dark, -sx * 0.3 + j * sx * 0.2, -sy * 0.1, 0);
+      return b;
+    }
+    if (k === 'gun') {
+      const M0 = mat(0x6c747c, 0.35, 0.9), M1 = mat(0x4b5258, 0.4, 0.85), bl = sx * 0.3;
+      const b = add(box(bl, sy * 0.96, sz * 0.96), M0, sx / 2 - bl / 2, 0, 0);
+      add(cyl(sy * 0.3, sx - bl, 24), M1, -bl / 2, 0, 0, 0, 0, Math.PI / 2);
+      add(cyl(sy * 0.38, sx * 0.18, 24), M1, -sx / 2 + sx * 0.09, 0, 0, 0, 0, Math.PI / 2);
+      [-1, 1].forEach(sd => add(cyl(sy * 0.09, sx * 0.55, 12), pipe, -sx * 0.1, sd * sy * 0.36, 0, 0, 0, Math.PI / 2));
+      [-1, 1].forEach(sd => add(box(sx * 0.35, 0.02, 0.02), dark, sx / 2 - sx * 0.2, sy * 0.45, sd * sz * 0.5));
+      add(box(0.02, sy * 0.55, 0.025), mat(0xc8b04a, 0.5, 0.6), sx / 2 + 0.005, 0, 0);
+      return b;
+    }
+    if (k === 'elec') {
+      const b = add(box(sx, sy * 0.96, sz * 0.92), mat(0x2f3a33, 0.65, 0.4), 0, -sy * 0.02, 0);
+      const fz = inward * sz * 0.46, nU = Math.max(1, Math.round(sy / 0.16));
+      for (let u = 0; u < nU; u++) {
+        const yy = -sy / 2 + (u + 0.5) * sy / nU;
+        add(box(sx * 0.94, 0.006, 0.01), dark, 0, yy + sy / nU / 2 - 0.004, fz + inward * 0.004);
+        for (let j = 0; j < 3; j++) add(cyl(0.012, 0.016, 10), dark, -sx * 0.3 + j * sx * 0.12, yy, fz + inward * 0.008, Math.PI / 2);
+        add(box(0.012, 0.012, 0.006), new T.MeshBasicMaterial({ color: u % 2 ? 0x3fd07a : 0xf0b040 }), sx * 0.3, yy + 0.02, fz + inward * 0.004);
+        add(box(sx * 0.26, sy / nU * 0.45, 0.004), mat(0x101614, 0.3, 0.2, { emissive: 0x0b2c19, emissiveIntensity: 1 }), sx * 0.08, yy, fz + inward * 0.003);
+      }
+      return b;
+    }
+    if (k === 'hyd') {
+      const M0 = mat(0x6d6390, 0.5, 0.6), r0 = Math.min(sx, sz) * 0.28;
+      const b = add(cyl(r0, sy * 0.7, 20), M0, -sx * 0.18, -sy * 0.15, 0);
+      add(box(sx * 0.4, sy * 0.45, sz * 0.5), mat(0x3a3f44, 0.55, 0.7), sx * 0.25, -sy * 0.27, 0);
+      add(new T.SphereGeometry(Math.min(sx, sz) * 0.2, 16, 12), M0, sx * 0.25, sy * 0.25, 0);
+      add(cyl(0.012, sy * 0.6, 8), pipe, -sx * 0.18, sy * 0.2, sz * 0.25);
+      add(cyl(0.012, sx * 0.5, 8), pipe, 0.03, sy * 0.4, sz * 0.25, 0, 0, Math.PI / 2);
+      return b;
+    }
+    if (k === 'optic') {
+      const M0 = mat(0x2f3a33, 0.55, 0.5);
+      const b = add(box(sx * 0.7, sy * 0.62, sz * 0.66), M0, 0, -sy * 0.12, 0);
+      add(cyl(0.032, sx * 0.3, 14), dark, sx * 0.45, -sy * 0.05, 0, 0, 0, Math.PI / 2);
+      add(new T.TorusGeometry(0.034, 0.01, 8, 18), mat(0x111111, 0.9, 0), sx * 0.6, -sy * 0.05, 0, 0, Math.PI / 2, 0);
+      add(box(sx * 0.5, sy * 0.3, sz * 0.5), M0, -sx * 0.05, sy * 0.33, 0);
+      add(box(0.01, sy * 0.2, sz * 0.36), mat(0x0c161d, 0.06, 0.9), -sx * 0.3, sy * 0.33, 0);
+      return b;
+    }
+    return add(box(sx, sy, sz), mat(K.color || '#777777', 0.7, 0.4), 0, 0, 0);
+  };
   /* ----- 彈體（真實外形） ----- */
   R3D.prototype.buildProjectile = function () {
     const T = this.T, sc = this.sc, geo = sc.geo, M = root.PG.MAT;
     const mats = {}; const matOf = k => mats[k] || (mats[k] = new T.MeshStandardMaterial({ color: (M[k] || M.steel2).c, metalness: (M[k] || M.steel2).m, roughness: (M[k] || M.steel2).r }));
     this.projMats = mats;
     const g = new T.Group(); this.proj = g; this.shotIn.add(g);
-    this.pNose = new T.Group(); this.pBody = new T.Group(); this.pTail = new T.Group(); this.pRod = null;
+    this.pNose = new T.Group(); this.pBody = new T.Group(); this.pTail = new T.Group(); this.pRod = null; this.tracer = null;
     g.add(this.pNose); g.add(this.pBody); g.add(this.pTail);
     if (!geo) return;
     const isRod = geo.kind === 'rod' || geo.kind === 'efp';
@@ -591,7 +920,8 @@
     });
     if (geo.tracer) {
       const tr = new T.Sprite(new T.SpriteMaterial({ map: this.radialTex('tracer', [[0, 'rgba(255,230,200,1)'], [0.3, 'rgba(255,90,50,.8)'], [1, 'rgba(255,40,20,0)']]), blending: T.AdditiveBlending, depthWrite: false, transparent: true }));
-      const s = Math.max(geo.tracer.r * 2.6, 0.01); // 曳光劑燃燒面約與彈底同尺寸 tr.scale.set(s, s, 1); tr.position.x = geo.tracer.x; this.pTail.add(tr); this.tracer = tr;
+      const s = Math.max(geo.tracer.r * 2.6, 0.01); // 曳光劑燃燒面約與彈底同尺寸
+      tr.scale.set(s, s, 1); tr.position.x = geo.tracer.x; this.pTail.add(tr); this.tracer = tr;
     }
     // 頭部激波（超音速）
     if (geo.mach && (sc.res.impactV || 0) > 360) {
@@ -863,6 +1193,7 @@
     });
     this.updateProjectile(t, ph, behind);
     this.updateArmor(t);
+    this.updateCaps();
     if (sc.field && sc.field.ok && this.fdeb) this.updateField(t, ph);
     this.updateSparks(t, ph);
     if (this.jet) this.updateJet(t);
