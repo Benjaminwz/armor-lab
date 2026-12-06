@@ -1266,6 +1266,8 @@
     [/(\d+)\s*組/g, '$1 sets' + SP],
     [/第\s*(\d+)\s*發/g, SP + 'shot $1' + SP],
     [/先前命中已(輕傷|重傷|陣亡)/g, SP + 'previous hit:' + SP + '$1'],
+    [/先前命中已打穿/g, SP + 'holed through by a previous hit' + SP],
+    [/先前命中挖開／震裂的部分/g, SP + 'part dug out / cracked by a previous hit' + SP],
     [/(殘餘射流|侵徹體)貫穿(.{1,12}?)（(\d+) mm）飛出車外/g, '$1' + SP + 'perforated the' + SP + '$2 ($3 mm) and left the vehicle' + SP],
     [/(殘餘射流|侵徹體)被(.{1,12}?)（(\d+) mm）擋下/g, '$1' + SP + 'was stopped by the' + SP + '$2 ($3 mm)' + SP],
     [/貫穿側裝甲（(\d+) mm）飛出車外/g, SP + 'perforated the side armor ($1 mm) and left the vehicle' + SP]
