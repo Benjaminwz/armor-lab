@@ -42,7 +42,7 @@
       ammoId: 'M829A1', ov: {}, presetId: 't64', stack: clone(P.layers), alpha: P.alpha, beta: 0, descent: 0,
       range: 2000, standoff: null, slatMode: 'random', compId: 'mbt', comp: { W: 2.2, H: 1.6, D: 2.2, hatch: false },
       crew: clone(D.DEFAULT_CREW), hitU: 0.55, vehId: 'mbt_east', crewVeh: null, seed: 1, view: '2d', speed: 1, rt: 'layers', challenge: null, log: [], best: {}, shotNo: 0,
-      xray: false, dock: 'ammo', scenId: null, opts: { quality: 'high', fx: 'full', vol: 0.7, rec: 'mp4', recRes: 'native', menu: true, xrayAuto: true, labels: false }
+      xray: false, dock: 'ammo', scenId: null, opts: { quality: 'high', fx: 'full', vol: 0.7, rec: 'mp4', recRes: 'native', menu: true, xrayAuto: true, labels: false, cineRec: true, lang: 'zh' }
     };
   };
   let S = def();
@@ -64,6 +64,7 @@
 
   /* ---------------- 渲染器 ---------------- */
   const r2d = new window.Render2D($('c2d'));
+  const r2dA = new window.Render2D($('c2dA')); r2dA.onHitMove = () => { }; r2dA.onHitDrop = () => { }; // A/B 對照的 A：只看不改
   let r3d = null;
   const threeOK = !!window.THREE;
   if (!threeOK) { $('v3d').disabled = true; $('v3d').title = '3D 函式庫未能載入'; }
@@ -105,29 +106,137 @@
     else if (mm.spare) { BEH.crew.forEach(c => { c.sev = 0; c.why = ['聽到「啪」的一聲']; }); BEH.kill.K = BEH.kill.M = BEH.kill.F = BEH.kill.X = false; }
     BEH.events = mm.ev.map(([t, text]) => ({ t, text }));
   }
+  /* ---------------- 連發累積損傷 ----------------
+     每一發開火後記錄這一發對各層造成的結果（貫穿孔、彈坑、ERA 磚起爆脫落、格柵條打斷、HESH 震裂），
+     以及乘員、模組、毀傷等級。下一發計算前，依兩發命中點沿板面的距離把這些損傷套回裝甲層：
+       ・新彈道落在舊孔裡 → 該板這一段已經沒有了（split.f = 0）
+       ・部分重疊 → 依重疊比例扣除有效厚度
+       ・孔周圍的震裂區：金屬約 2.5 倍孔半徑、陶瓷整片粉碎（≥ 8 cm），區內抗力折減
+     打在同一點就是鑽同一個洞；拖曳命中點換位置看相鄰彈孔的影響。任務模式不使用。 */
+  const multiOn = () => !!S.multi && !curCh();
+  const hitsKey = () => vehId() + '|' + JSON.stringify(S.stack);
+  if (!Array.isArray(S.hits)) S.hits = [];
+  function damageStack() {
+    const hits = multiOn() ? S.hits : null;
+    if (!hits || !hits.length) return S.stack;
+    const a = ammo(), cls = E.classOf(a), e = env();
+    const cal = window.PG ? window.PG.calOf(a) : 0.1;
+    const rp = cls === 'KE' ? a.D / 2000 : cls === 'CE' ? 0.025 * a.CD / 1000 : 0.45 * cal; // 這一發侵徹體（或射流）的半徑
+    const out = clone(S.stack);
+    out.forEach((Ly, g) => {
+      const c = Math.cos(E.effTheta(e, Ly.rel || 0));
+      const M = D.MATS[Ly.mat] || {}; const metal = Ly.kind === 'nera' || !!M.metal;
+      let f = 1, inC = false; const holes = [];
+      hits.forEach(h => {
+        const ef = h.eff && h.eff[g]; if (!ef) return;
+        const d = (h.u - S.hitU) * h.L; // 沿板面距離（m）
+        const dp = Math.abs(d) * c;      // 兩條彈道的垂直距離
+        if (ef.t === 'tile') { holes.push({ d, r: 0.22, s: 1, sz: 0.2, dep: 1 }); if (Math.abs(d) < 0.22) Ly.gone = true; return; }
+        if (ef.t === 'slat') { holes.push({ d, r: 0.25, s: 1, dep: 1 }); if (Math.abs(d) < 0.25) Ly.gone = true; return; }
+        const r = ef.r || 0.01;
+        const Rz = ef.cer ? Math.max(5 * r, 0.08) : metal ? 2.5 * r : 3 * r, kz = ef.cer ? 0.55 : metal ? 0.25 : 0.35;
+        if (ef.t === 'crack') { holes.push({ d, r: 0.0005, dep: 0, z: r }); if (dp < r) f *= 1 - (ef.k || 0.2); return; }
+        if (ef.t === 'hole') {
+          if (dp + rp <= r) f = 0;
+          else if (dp < r + rp) { f *= 1 - 0.85 * Math.min(1, (r + rp - dp) / (2 * rp)); inC = true; }
+          holes.push({ d, r, dep: 1, z: Rz, cer: ef.cer, soot: h.soot });
+        } else if (ef.t === 'crater') {
+          if (dp < r + 0.5 * rp) { f *= 1 - 0.9 * ef.dep; inC = true; }
+          holes.push({ d, r, dep: ef.dep, z: Rz, cer: ef.cer, soot: h.soot });
+        }
+        if (dp < Rz) f *= 1 - kz * (1 - dp / Rz) * (ef.t === 'crater' ? 0.6 : 1);
+      });
+      if (holes.length) Ly.holes = holes;
+      if ((Ly.kind === 'plate' || Ly.kind === 'nera') && f < 0.98) {
+        // 碎甲彈靠的是板的完整性：只當作板變薄（孔洞周圍仍有大片完好鋼板可貼附）
+        if (cls === 'HESH') { if (Ly.kind === 'plate') Ly.t = Ly.t * Math.max(f, 0.35); }
+        else Ly.split = { f: Math.max(0, f), inCrater: inC };
+      }
+    });
+    return out;
+  }
+  function makeHit() {
+    const a = ammo(), cls = RES.cls; const F = SC && SC.field && SC.field.ok ? SC.field : null;
+    const cal = window.PG ? window.PG.calOf(a) : 0.1;
+    const r0 = cls === 'KE' ? 1.1 * a.D / 1000 : cls === 'CE' ? 0.09 * a.CD / 1000 : 0.55 * cal;
+    const spans = {}; RES.subs.forEach(s => { const q = spans[s.group] || (spans[s.group] = [s.p0, s.p1]); q[0] = Math.min(q[0], s.p0); q[1] = Math.max(q[1], s.p1); });
+    const byG = {}; RES.layers.forEach(l => { if (l.sub) (byG[l.sub.group] || (byG[l.sub.group] = [])).push(l); });
+    const eff = {};
+    S.stack.forEach((Ly, g) => {
+      const ls = byG[g]; if (!ls && !(Ly.kind === 'era' && RES.events.some(e => e.type === 'era' && e.group === g))) return;
+      if (Ly.kind === 'era') { if (RES.events.some(e => e.type === 'era' && e.group === g)) eff[g] = { t: 'tile' }; return; }
+      if (Ly.kind === 'slat') { if (RES.verdict !== 'fuze') eff[g] = { t: 'slat' }; return; }
+      if (Ly.kind === 'gap') return;
+      if (cls === 'HESH') { if (/scab|bulge/.test(RES.verdict) && ls.some(l => l.state === 'stopped')) eff[g] = { t: 'crack', r: 1.6 * cal, k: RES.verdict === 'bulge' ? 0.12 : 0.25 }; return; }
+      const mats = ls.filter(l => l.sub.kind === 'mat'); if (!mats.length) return;
+      const S0 = F && F.subInfo.find(q => q.s === mats[0].sub); const r = S0 && S0.rPhys ? S0.rPhys : r0;
+      const cer = (D.MATS[Ly.mat] || {}).cat === '陶瓷';
+      const rico = mats.find(l => l.state === 'ricochet'); if (rico) { eff[g] = { t: 'crater', r: r0 * 0.8, dep: 0.06, cer }; return; }
+      const stp = mats.find(l => l.state === 'stopped'); const sp = spans[g];
+      if (stp) {
+        const pEnd = stp.depth != null ? stp.sub.p0 + stp.depth : (RES.depthP != null ? RES.depthP : stp.sub.p0);
+        eff[g] = { t: 'crater', r, dep: clamp((pEnd - sp[0]) / Math.max(sp[1] - sp[0], 1e-6), 0.02, 0.98), cer };
+      } else eff[g] = { t: 'hole', r, cer };
+    });
+    let soot = cls === 'CE' ? Math.max(0.12, 3.2 * a.CD / 1000) : cls === 'HESH' ? Math.max(0.14, 2.8 * cal) : cls === 'KE' ? Math.max(0.08, 5 * a.D / 1000) : Math.max(0.08, 2 * cal);
+    if (RES.verdict === 'ricochet') soot *= 0.7;
+    const L = HULL ? Math.hypot(HULL.B.x - HULL.A.x, HULL.B.y - HULL.A.y) : 1;
+    const crew = BEH ? BEH.crew.map((c, i) => ({ name: (S.crew[i] || {}).name, sev: c.sev | 0 })) : [];
+    const mods = BEH ? BEH.modules.map(m => ({ id: m.id, s: Math.max(m.state | 0, m.prior | 0) })) : [];
+    const k = BEH && BEH.kill ? BEH.kill : {};
+    return { u: S.hitU != null ? S.hitU : 0.55, L, cls, ammo: a.name, verdict: RES.verdict, eff, soot, crew, mods, kill: { K: !!k.K, M: !!k.M, F: !!k.F, X: !!k.X }, cook: !!(BEH && BEH.cookoff) };
+  }
+  /** 把先前命中的乘員、模組、毀傷等級合併進這一發的結果（取較重者） */
+  function applyPrior() {
+    const hits = multiOn() ? S.hits : null; if (!hits || !hits.length || !BEH) return;
+    const last = hits[hits.length - 1], n = hits.length;
+    BEH.crew.forEach((c, i) => {
+      const nm = (S.crew[i] || {}).name; const p = ((last.crew || []).find(q => q.name === nm) || {}).sev | 0;
+      if (!p) return; c.prior = p;
+      if (p >= c.sev) { c.sev = p; c.why = [`先前命中已${window.SEV_LABEL[p]}`].concat((c.why || []).filter(w => w)); }
+    });
+    BEH.modules.forEach(m => { const p = ((last.mods || []).find(q => q.id === m.id) || {}).s | 0; if (p) { m.prior = p; m.state = Math.max(m.state | 0, p); } });
+    const k = BEH.kill || (BEH.kill = { why: [] });
+    ['K', 'M', 'F', 'X'].forEach(q => { if (last.kill && last.kill[q] && !k[q]) { k[q] = true; (k.why || (k.why = [])).push(`${q}-KILL：先前命中已造成`); } });
+    const gs = [];
+    (RES.dstack || []).forEach((Ly, g) => {
+      if (Ly.gone) gs.push(`第 ${g + 1} 層${Ly.kind === 'slat' ? '格柵已打斷' : ' ERA 已脫落'}`);
+      else if (Ly.split) gs.push(`第 ${g + 1} 層${Ly.split.f <= 0.02 ? '已打穿' : `剩約 ${Math.round(Ly.split.f * 100)}% 有效厚度`}`);
+      else if (Ly.t !== (S.stack[g] || {}).t) gs.push(`第 ${g + 1} 層等效減薄至 ${Math.round(Ly.t)} mm`);
+    });
+    RES.notes.unshift(`連發累積：這輛車已中 ${n} 發。` + (gs.length ? `這條彈道上：${gs.join('、')}。` : '先前彈孔離這條彈道夠遠，裝甲未受影響。') + (last.cook ? '（此車先前已殉爆）' : ''));
+  }
+  function updMulti() {
+    const on = multiOn(), b = $('newVeh'), cb = $('multiShot');
+    if (cb) { cb.checked = !!S.multi; cb.closest('label').hidden = !!curCh(); }
+    if (b) { b.hidden = !on || !S.hits.length; b.textContent = `換新車 · 已中 ${S.hits.length} 發`; }
+  }
   function compute() {
     const a = ammo(); const e = env();
-    RES = E.simulate(a, S.stack, e);
+    if (AB && curCh()) abEnd();
+    if (S.hits.length && S.hitsKey !== hitsKey()) { S.hits = []; if (S.multi) toast('車輛或裝甲配置變了：先前的彈孔已清除'); }
+    const dst = damageStack(); RES = E.simulate(a, dst, e); RES.dstack = dst;
     buildHull();
-    BEH = E.behind(RES, HULL, S.crew, e); applyMeme();
+    BEH = E.behind(RES, HULL, S.crew, e); applyMeme(); applyPrior();
     const geo = window.PG.geometry(a); const seq = window.PG.sequence(RES, a, geo);
     (RES.events || []).forEach(ev => { if (ev.type === 'era' && ev.tandem && seq.tPre != null) ev.tVis = seq.tPre + 4e-5; });
-    SC = { res: RES, beh: BEH, ammo: a, stack: S.stack, env: e, comp: S.comp, hull: HULL, geo, seq, crew: S.crew, armorName: presetName() };
+    SC = { res: RES, beh: BEH, ammo: a, stack: S.stack, env: e, comp: S.comp, hull: HULL, geo, seq, crew: S.crew, armorName: presetName(), hitsN: multiOn() ? S.hits.length : 0 };
+    updMulti();
     buildTimeline();
     try { SC.field = window.ArmorField ? new window.ArmorField(SC) : null; } catch (err) { console.warn('材料場建立失敗', err); SC.field = null; }
     r2d.setScene(SC);
     if (r3d && S.view === '3d') r3d.setScene(SC);
     else if (r3d) r3d.needsScene = true;
-    renderSummary(); renderArmorStats(); renderReport(); curvesDirty = true; if (S.rt === 'curves') scheduleCurves();
+    renderSummary(); renderArmorStats(); renderReport(); renderAB(); curvesDirty = true; if (S.rt === 'curves') scheduleCurves();
     if (curCh()) msnDirty();
     if (!P.playing) { P.d = curCh() ? 0 : P.dur; drawNow(); }
   }
   function computeBehindOnly() {
-    BEH = E.behind(RES, HULL, S.crew, env()); applyMeme();
+    BEH = E.behind(RES, HULL, S.crew, env()); applyMeme(); applyPrior();
     SC.beh = BEH; SC.crew = S.crew; buildTimeline();
     r2d.setScene(SC);
     if (r3d && S.view === '3d' && r3d.sc) { r3d.setBehind(SC); S.crew.forEach((c, i) => r3d.moveCrew(i, c)); }
-    renderSummary(); if (S.rt === 'crew') renderReport();
+    renderSummary(); renderAB(); if (S.rt === 'crew') renderReport();
     if (curCh()) msnDirty();
     if (!P.playing) drawNow();
   }
@@ -159,26 +268,100 @@
     SC.tPen1 = tP1;
     P.tC = SC.seq && SC.seq.tContact < 0 ? SC.seq.tContact : 0; P.F = P.tC < 0 ? 1.6 : 0; P.dur += P.F;
   }
-  function simAt(d) {
-    const F = P.F || 0, tC = P.tC || 0;
-    if (d < P.A) return { phase: 'approach', t: tC - (P.A - d) / P.A * P.tA, focus: 0 };
-    if (d < P.A + F) return { phase: 'fuze', t: tC * (1 - (d - P.A) / F), focus: 0 };
+  /** 依時間軸位置 d（秒）求模擬狀態；Q 為時間軸參數（目前的 P，或 A/B 對照時釘選的 A） */
+  function simAtP(Q, d) {
+    const F = Q.F || 0, tC = Q.tC || 0, fz = F > 0;
+    if (d < Q.A) return { phase: 'approach', t: tC - (Q.A - d) / Q.A * Q.tA, focus: 0, pu: d / Q.A, fz };
+    if (d < Q.A + F) return { phase: 'fuze', t: tC * (1 - (d - Q.A) / F), focus: 0, pu: (d - Q.A) / F, fz };
     d -= F;
-    if (d < P.A + P.Pn) return { phase: 'pen', t: P.tP1 * (d - P.A) / P.Pn, focus: 0 };
-    if (d < P.A + P.Pn + P.B) { const u = (d - P.A - P.Pn) / P.B; return { phase: 'behind', t: P.tP1 + P.TB * Math.pow(u, 1.7), focus: Math.min(1, u * 3.5) }; }
-    const tB = P.tP1 + P.TB;
-    if (d < P.A + P.Pn + P.B + P.C) { const u = (d - P.A - P.Pn - P.B) / P.C; return { phase: 'cool', t: tB + (P.TC - tB) * Math.pow(u, 2.2), focus: 1 }; }
-    return { phase: 'end', t: P.TC, focus: 1 };
+    if (d < Q.A + Q.Pn) return { phase: 'pen', t: Q.tP1 * (d - Q.A) / Q.Pn, focus: 0, pu: (d - Q.A) / Q.Pn, fz };
+    if (d < Q.A + Q.Pn + Q.B) { const u = (d - Q.A - Q.Pn) / Q.B; return { phase: 'behind', t: Q.tP1 + Q.TB * Math.pow(u, 1.7), focus: Math.min(1, u * 3.5), pu: u, fz }; }
+    const tB = Q.tP1 + Q.TB;
+    if (d < Q.A + Q.Pn + Q.B + Q.C) { const u = (d - Q.A - Q.Pn - Q.B) / Q.C; return { phase: 'cool', t: tB + (Q.TC - tB) * Math.pow(u, 2.2), focus: 1, pu: u, fz }; }
+    return { phase: 'end', t: Q.TC, focus: 1, pu: 1, fz };
+  }
+  function simAt(d) { return simAtP(P, d); }
+  /** 把一個狀態（階段＋階段內進度）換算成另一條時間軸 Q 上的位置：A/B 對照時兩邊依「階段」同步 */
+  function mapD(Q, st) {
+    const F = Q.F || 0;
+    const seg = { approach: [0, Q.A], fuze: [Q.A, F], pen: [Q.A + F, Q.Pn], behind: [Q.A + F + Q.Pn, Q.B], cool: [Q.A + F + Q.Pn + Q.B, Q.C] }[st.phase];
+    if (!seg) return Q.dur;
+    if (st.phase === 'fuze' && !F) return Q.A - 1e-6;
+    return seg[0] + seg[1] * clamp(st.pu || 0, 0, 1);
   }
   let fieldBehind = false;
+  /* ---------------- A/B 對照 ----------------
+     把目前這一發（場景、時間軸、材料場）整個釘選為 A；之後改任何參數再開火就是 B。
+     兩邊依「階段＋階段內進度」同步（各自的真實時間不同：例如 HEAT 與長桿的侵徹時間差好幾倍）。 */
+  let AB = null;
+  function abStats(sc) {
+    const res = sc.res, beh = sc.beh, c = [0, 0, 0, 0]; if (beh) beh.crew.forEach(x => c[x.sev]++);
+    const kl = beh && beh.kill ? ['K', 'M', 'F'].filter(q => beh.kill[q]) : [];
+    return {
+      ammo: sc.ammo.name, armor: sc.armorName, veh: sc.hull.short || sc.hull.name,
+      rng: res.cls === 'CE' ? `${f2(res.standoff / (sc.ammo.CD / 1000))} CD` : `${sc.env.range} m`, ang: `${f1(sc.env.alpha)}° / ${f1(sc.env.beta)}°`,
+      V: VERDICT(res), vimp: res.cls === 'CE' ? null : res.impactV, cap: res.capRHA, eq: res.cls === 'HESH' ? null : res.totalEq,
+      margin: res.margin <= -998 ? null : res.margin, nFrag: beh ? beh.nFrag : null, qsp: beh ? beh.qspTotal / 1000 : null,
+      cook: beh && beh.cookoff && beh.cookoff.peak ? beh.cookoff.peak / 1e6 : 0, cas: c, kill: kl.length ? kl.map(q => q + '-KILL').join(' ') : '—',
+      mods: beh ? beh.modules.filter(m => m.state > 0).length : 0
+    };
+  }
+  function abLabel(st) { return `${esc(st.ammo)} → ${esc(st.armor)} · ${esc(st.ang)}`; }
+  function abStart() {
+    if (!SC || curCh()) return;
+    if (S.view === '3d') setView('2d');
+    AB = { sc: SC, P: Object.assign({}, P), stats: abStats(SC) };
+    $('viewport').classList.add('ab'); $('c2dA').hidden = false; $('abBtn').setAttribute('aria-pressed', 'true'); $('abBtn').textContent = '結束對照';
+    r2dA.setScene(AB.sc); r2dA.thermal = !!S.thermal;
+    resize(); renderAB();
+    toast('已釘選 A。改彈種、角度、裝甲或車輛後開火，右邊就是 B，兩邊同步播放。');
+  }
+  function abEnd() {
+    if (!AB) return; AB = null;
+    $('viewport').classList.remove('ab'); $('c2dA').hidden = true; $('abBtn').setAttribute('aria-pressed', 'false'); $('abBtn').textContent = 'A/B 對照';
+    resize(); renderAB();
+  }
+  function drawA(st) {
+    const Q = AB.P, stA = simAtP(Q, mapD(Q, st)); const F = AB.sc.field;
+    if (F && F.ok) { if (F !== SC.field) { F.advance(Math.max(stA.t, 0), P.playing ? 22 : 90); F.render(S.thermal ? 'thermal' : 'normal', false); } stA.fieldT = F.t; }
+    r2dA.xray = !!S.xray || (S.opts.xrayAuto && /behind|cool|end/.test(stA.phase) && /perforated|scab/.test(AB.sc.res.verdict));
+    r2dA.thermal = !!S.thermal; r2dA.draw(stA);
+  }
+  function renderAB() {
+    const el = $('abPanel'); if (!AB || !SC) { el.hidden = true; return; }
+    const A = AB.stats, B = abStats(SC);
+    $('abLabA').innerHTML = `<b>A</b>${abLabel(A)}`; $('abLabB').innerHTML = `<b>B</b>${abLabel(B)}`;
+    const rows = [];
+    const txt = (lab, a, b) => rows.push(`<tr class="${a !== b ? 'chg' : ''}"><td>${lab}</td><td class="txt">${esc(a)}</td><td class="txt${a !== b ? ' dif' : ''}">${esc(b)}</td><td></td></tr>`);
+    const num = (lab, a, b, fmt) => {
+      const d = a != null && b != null && isFinite(a) && isFinite(b) ? b - a : null; const ch = d != null ? Math.abs(d) > 0.5 * Math.pow(10, -(fmt === f2 ? 2 : fmt === f1 ? 1 : 0)) : a !== b;
+      rows.push(`<tr class="${ch ? 'chg' : ''}"><td>${lab}</td><td>${fmt(a)}</td><td class="${ch ? 'dif' : ''}">${fmt(b)}</td><td>${d == null || !ch ? '' : (d > 0 ? '+' : '−') + fmt(Math.abs(d))}</td></tr>`);
+    };
+    txt('彈種', A.ammo, B.ammo); txt('靶板', A.armor, B.armor); txt('車輛', A.veh, B.veh); txt('距離 / 炸高', A.rng, B.rng); txt('α / β', A.ang, B.ang);
+    rows.push(`<tr class="${A.V.code !== B.V.code ? 'chg' : ''}"><td>判定</td><td><span class="pill" style="color:${A.V.color}">${esc(A.V.code)} ${esc(A.V.word)}</span></td><td><span class="pill" style="color:${B.V.color}">${esc(B.V.code)} ${esc(B.V.word)}</span></td><td></td></tr>`);
+    num('撞擊速度 m/s', A.vimp, B.vimp, f0); num('穿深能力 mm', A.cap, B.cap, f0); num('消耗等效 RHA mm', A.eq, B.eq, f0); num('餘量 mm', A.margin, B.margin, f0);
+    num('破片 片', A.nFrag, B.nFrag, f0); num('車內氣壓峰值 kPa', A.qsp, B.qsp, f1); if (A.cook || B.cook) num('殉爆壓力 MPa', A.cook, B.cook, f2);
+    num('陣亡', A.cas[3], B.cas[3], f0); num('重傷', A.cas[2], B.cas[2], f0); num('輕傷', A.cas[1], B.cas[1], f0);
+    txt('毀傷', A.kill, B.kill); num('受損模組', A.mods, B.mods, f0);
+    el.innerHTML = `<div class="sec-h"><h2>A/B 對照</h2><button class="btn small" id="abRepin" title="把目前的 B 釘選成新的 A">以 B 為新 A</button></div>
+      <table class="t"><thead><tr><th class="l">項目</th><th>A</th><th>B</th><th>差 (B−A)</th></tr></thead><tbody>${rows.join('')}</tbody></table>`;
+    el.hidden = false;
+  }
+  $('abBtn').addEventListener('click', () => { if (AB) abEnd(); else abStart(); });
+  document.addEventListener('click', e => { if (e.target.id === 'abRepin' && AB) abStart(); });
   function drawNow() {
     if (!SC) return;
     const st = simAt(P.d);
     if (SC.field && SC.field.ok) { fieldBehind = !SC.field.advance(Math.max(st.t, 0), P.playing ? 22 : 90); st.fieldT = SC.field.t; SC.field.render(S.thermal ? 'thermal' : 'normal', S.view === '3d'); }
-    const xr = !!S.xray || (S.opts.xrayAuto && /behind|cool|end/.test(st.phase) && (/perforated|scab/.test(RES.verdict)));
+    // 自動 X 光：後效階段開啟；電影鏡頭在拉遠看車外（冷卻階段後段）時關掉，讓殉爆與車外損傷看得到
+    const cineX = S.view === '3d' && r3d && r3d.camMode === 'cine';
+    const autoX = cineX ? ((st.phase === 'behind' && st.pu > 0.12) || (st.phase === 'cool' && st.pu < 0.22)) : /behind|cool|end/.test(st.phase);
+    const xr = !!S.xray || (S.opts.xrayAuto && autoX && (/perforated|scab/.test(RES.verdict)));
     r2d.xray = xr; if (r3d) r3d.xray = xr;
     sfxStep(st); msnTick(st);
     if (S.view === '3d' && r3d) { if (r3d.needsScene) { r3d.setScene(SC); r3d.needsScene = false; } r3d.draw(st); } else r2d.draw(st);
+    if (AB && S.view !== '3d') drawA(st);
+    const cineOn = S.view === '3d' && !!r3d && r3d.camMode === 'cine'; if (cineOn !== drawNow.cine) { drawNow.cine = cineOn; $('viewport').classList.toggle('cine', cineOn); }
     $('hudPhase').textContent = { approach: '彈道飛行', fuze: '引信作用・起爆', pen: '侵徹', behind: '車內後效', cool: '冷卻・熱傳導', end: '結束' }[st.phase] + (fieldBehind ? '（熱傳導計算中）' : '');
     $('hudClock').textContent = st.phase === 'approach' ? `T − ${Math.abs(st.t * 1e3).toFixed(2)} ms` : (st.t < 2e-3 ? `t = ${(st.t * 1e6).toFixed(0)} µs` : (st.t < 1 ? `t = ${(st.t * 1e3).toFixed(2)} ms` : `t = ${st.t.toFixed(2)} s`));
     $('scrub').value = Math.round(P.d / P.dur * 1000);
@@ -209,17 +392,27 @@
   $('playBtn').addEventListener('click', () => { if (P.playing) { P.playing = false; setPlayUI(); } else play(false); });
   $('fireBtn').addEventListener('click', () => {
     if ($('autoRec').checked && !REC.active) { REC.start(true); }
-    r2d.userCam = null; $('camAuto').hidden = true; if (r3d) r3d.applyCam('auto');
+    r2d.userCam = null; $('camAuto').hidden = true;
+    if (r3d) r3d.applyCam(r3d.camMode === 'cine' || ($('autoRec').checked && S.opts.cineRec !== false && S.view === '3d') ? 'cine' : 'auto');
     if (curCh()) { if (!shotsLeft(curCh())) return; msnFire(); }
+    const multi = multiOn();
+    if (multi && SC && SC.hitsN !== S.hits.length) compute(); // 把上一發的彈孔套進來再打
     logShot(); playFireSound(); play(true);
+    if (multi) { if (!S.hits.length) S.hitsKey = hitsKey(); S.hits.push(makeHit()); if (S.hits.length > 40) S.hits.shift(); save(); updMulti(); }
     
   });
   $('replayBtn').addEventListener('click', () => play(true));
+  $('multiShot').addEventListener('change', e => {
+    S.multi = e.target.checked; S.hits = []; save(); compute();
+    if (S.multi) toast('連發累積：之後每一發都打在同一輛車上，彈孔、脫落的 ERA、乘員與模組損傷都會留著。同一點連打就是鑽同一個洞，拖曳命中點可換位置。');
+  });
+  $('newVeh').addEventListener('click', () => { S.hits = []; save(); compute(); toast('換上一輛全新的車'); });
   $('speedSel').addEventListener('change', e => { S.speed = +e.target.value; save(); });
   $('scrub').addEventListener('input', e => { if (curCh() && MS.state === 'plan') { e.target.value = 0; return; } P.playing = false; setPlayUI(); P.d = (+e.target.value / 1000) * P.dur; drawNow(); });
 
   /* ---------------- 視圖切換 ---------------- */
   function setView(v) {
+    if (v === '3d' && AB) { abEnd(); toast('A/B 對照只在 2D 檢視使用，已結束對照'); }
     if (v === '3d' && !ensure3D()) v = '2d';
     S.view = v; save();
     $('v2d').setAttribute('aria-pressed', v === '2d'); $('v3d').setAttribute('aria-pressed', v === '3d');
@@ -247,7 +440,7 @@
   $('cutRange').value = S.opts.cut || 0;
   $('cutRange').addEventListener('input', e => { S.opts.cut = +e.target.value; if (r3d) r3d.setCut(S.opts.cut / 100); save(); drawNow(); });
   $('cutRange').addEventListener('dblclick', e => { e.target.value = 0; e.target.dispatchEvent(new Event('input')); });
-  function resize() { r2d.resize(); if (r3d && S.view === '3d') r3d.resize(); drawNow(); }
+  function resize() { r2d.resize(); if (AB) r2dA.resize(); if (r3d && S.view === '3d') r3d.resize(); drawNow(); }
   new ResizeObserver(() => resize()).observe($('viewport'));
   // 3D 互動時重繪
   $('c3d').addEventListener('pointermove', () => { if (r3d) r3d.dirty = true; });
@@ -533,7 +726,8 @@
     const st = { perforated: ['cp', '貫穿'], stopped: ['pp', '止於此層'], air: ['mute', '空氣'], slat: ['mute', '格柵'], ricochet: ['warn', '跳彈'], partial: ['pp', '部分'] };
     const rows = res.layers.map(l => {
       const s = l.sub; const Ly = S.stack[s.group] || {}; let name;
-      if (s.kind === 'gap') name = s.slatGap ? '格柵間隔' : '空氣間隙';
+      if (s.kind === 'gap' && s.holeMat) name = s.slatGone ? '格柵（先前命中已打斷）' : s.eraGone ? `${(D.ERAS[s.eraModel] || {}).name || 'ERA'}（先前命中已起爆脫落）` : `${(D.MATS[s.holeMat] || {}).name || s.holeMat}（先前命中${s.splitPart ? '挖開／震裂的部分' : '已打穿'}）`;
+      else if (s.kind === 'gap') name = s.slatGap ? '格柵間隔' : '空氣間隙';
       else if (s.kind === 'slat') name = '格柵';
       else { name = (D.MATS[s.mat] || {}).name || s.mat; if (s.era) name = `${(D.ERAS[s.eraModel] || {}).name} · ${s.era === 'expl' ? '炸藥' : s.era === 'front' ? '前板' : '後板'}`; if (s.nera) name = `NERA · ${s.nera === 'mid' ? '橡膠' : s.nera === 'front' ? '前板' : '後板'}`; }
       const [pc, pl] = st[l.state] || ['mute', l.state];
@@ -685,7 +879,7 @@
   function logShot() {
     S.shotNo = (S.shotNo || 0) + 1;
     const V = VERDICT(RES); const c = casualties();
-    S.log.unshift({ no: S.shotNo, ts: new Date().toISOString().slice(0, 16).replace('T', ' '), ammo: ammo().name, armor: presetName(), range: RES.cls === 'CE' ? `${f2(RES.standoff / (ammo().CD / 1000))} CD` : `${S.range} m`, a: S.alpha, b: S.beta, v: V.code, w: V.word, m: RES.margin, cas: `${c[3]}/${c[2]}/${c[1]}` });
+    S.log.unshift({ no: S.shotNo, ts: new Date().toISOString().slice(0, 16).replace('T', ' '), ammo: ammo().name, armor: presetName() + (multiOn() ? ` · 連發第 ${S.hits.length + 1} 發` : ''), range: RES.cls === 'CE' ? `${f2(RES.standoff / (ammo().CD / 1000))} CD` : `${S.range} m`, a: S.alpha, b: S.beta, v: V.code, w: V.word, m: RES.margin, cas: `${c[3]}/${c[2]}/${c[1]}` });
     S.log = S.log.slice(0, 60); save(); renderSummary(); if (S.rt === 'log') renderReport();
   }
   function logTable() {
@@ -1042,8 +1236,9 @@ HESH：接觸 → 鼻部壓潰鋪展約 1 倍口徑 / 撞擊速度 → 底引信
   const REC = {
     active: false, mode: null, chunks: [], cv: document.createElement('canvas'), auto: false, blob: null, url: null, ext: 'mp4', W: 0, H: 0, frame: 0,
     src() { return S.view === '3d' && r3d ? $('c3d') : $('c2d'); },
+    ab() { return !!AB && S.view !== '3d'; },
     size() {
-      const src = this.src(); let w = src.width, h = src.height; const res = S.opts.recRes;
+      const src = this.src(); let w = src.width + (this.ab() ? $('c2dA').width : 0), h = src.height; const res = S.opts.recRes;
       if (res === '1080') return [1920, 1080];
       if (res === '720') return [1280, 720];
       const m = Math.min(1, 3840 / Math.max(w, 1)); w = Math.round(w * m); h = Math.round(h * m);
@@ -1055,8 +1250,20 @@ HESH：接觸 → 鼻部壓潰鋪展約 1 倍口徑 / 撞擊速度 → 底引信
       else { const [w, h] = this.size(); if (this.cv.width !== w) { this.cv.width = w; this.cv.height = h; } }
       const g = this.cv.getContext('2d'); const W = this.cv.width, H = this.cv.height;
       g.setTransform(1, 0, 0, 1, 0, 0); g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
+      if (this.ab()) {
+        // A/B：左右兩半並排
+        const a = $('c2dA'), tw = a.width + src.width, th = Math.max(a.height, src.height);
+        const s = Math.min(W / tw, H / th), ox = (W - tw * s) / 2, oy = (H - th * s) / 2;
+        g.drawImage(a, ox, oy, a.width * s, a.height * s); g.drawImage(src, ox + a.width * s, oy, src.width * s, src.height * s);
+        g.fillStyle = '#05070a'; g.fillRect(ox + a.width * s - 1, oy, 2, th * s);
+        g.font = `700 ${Math.round(18 * s * (window.devicePixelRatio || 1))}px "JetBrains Mono", monospace`; g.textBaseline = 'bottom'; g.fillStyle = 'rgba(244,182,60,.95)';
+        g.fillText('A', ox + 12 * s, oy + th * s - 12 * s); g.fillText('B', ox + a.width * s + 12 * s, oy + th * s - 12 * s);
+        if (this.active && this.mode === 'webcodecs') this.encodeFrame();
+        return;
+      }
       const s = Math.min(W / src.width, H / src.height); const dw = src.width * s, dh = src.height * s, ox = (W - dw) / 2, oy = (H - dh) / 2;
       g.drawImage(src, ox, oy, dw, dh);
+      if (drawNow.cine) { const bh = Math.round(dh * 0.085); g.fillStyle = '#000'; g.fillRect(ox, oy, dw, bh); g.fillRect(ox, oy + dh - bh, dw, bh); }
       if (S.view === '3d') { const sx = dw / src.clientWidth; g.setTransform(sx, 0, 0, sx, ox, oy); window.Render2D.overlay(g, src.clientWidth, src.clientHeight, SC, st || simAt(P.d), { footer: 1 }); }
       if (this.active && this.mode === 'webcodecs') this.encodeFrame();
     },
@@ -1229,19 +1436,25 @@ HESH：接觸 → 鼻部壓潰鋪展約 1 倍口徑 / 撞擊速度 → 底引信
   function openSettings() {
     const o = S.opts;
     $('optQuality').value = o.quality; $('optFx').value = o.fx; $('optVol').value = o.vol; $('optVolOut').textContent = Math.round(o.vol * 100) + '%';
-    $('optRec').value = o.rec; $('optRecRes').value = o.recRes; $('optMenu').checked = !!o.menu; $('optXrayAuto').checked = !!o.xrayAuto; $('optLabels').checked = !!o.labels;
+    $('optRec').value = o.rec; $('optRecRes').value = o.recRes; $('optMenu').checked = !!o.menu; $('optXrayAuto').checked = !!o.xrayAuto; $('optLabels').checked = !!o.labels; $('optCineRec').checked = o.cineRec !== false;
+    $('optLang').value = o.lang === 'en' ? 'en' : 'zh';
     $('setModal').hidden = false;
   }
+  /** 切換介面語言：英文由 i18n.js 在載入時套用，所以立即存檔後重新載入 */
+  function setLang(v) { S.opts.lang = v === 'en' ? 'en' : 'zh'; try { localStorage.setItem(LS, JSON.stringify(S)); } catch (_) { } location.reload(); }
+  $('langBtn').textContent = S.opts.lang === 'en' ? '中文' : 'EN';
+  $('langBtn').addEventListener('click', () => setLang(S.opts.lang === 'en' ? 'zh' : 'en'));
   const closeSettings = () => { $('setModal').hidden = true; };
   $('setBtn').addEventListener('click', openSettings);
   $('setClose').addEventListener('click', closeSettings); $('setOk').addEventListener('click', closeSettings);
   $('setModal').addEventListener('click', e => { if (e.target.id === 'setModal') closeSettings(); });
   $('setModal').addEventListener('input', e => {
     const o = S.opts, id = e.target.id;
+    if (id === 'optLang') { setLang(e.target.value); return; }
     if (id === 'optQuality') o.quality = e.target.value; else if (id === 'optFx') o.fx = e.target.value;
     else if (id === 'optVol') { o.vol = +e.target.value; $('optVolOut').textContent = Math.round(o.vol * 100) + '%'; }
     else if (id === 'optRec') o.rec = e.target.value; else if (id === 'optRecRes') o.recRes = e.target.value;
-    else if (id === 'optMenu') o.menu = e.target.checked; else if (id === 'optXrayAuto') o.xrayAuto = e.target.checked; else if (id === 'optLabels') o.labels = e.target.checked;
+    else if (id === 'optMenu') o.menu = e.target.checked; else if (id === 'optXrayAuto') o.xrayAuto = e.target.checked; else if (id === 'optLabels') o.labels = e.target.checked; else if (id === 'optCineRec') o.cineRec = e.target.checked;
     save(); applyOpts(); drawNow();
   });
   $('setReset').addEventListener('click', () => { if (!confirm('清除所有設定、紀錄與任務成績？')) return; try { localStorage.removeItem(LS); } catch (_) { } location.reload(); });

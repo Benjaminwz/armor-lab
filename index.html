@@ -111,8 +111,34 @@ details.adv .grid2 { margin-top: 8px; }
 .vp-tools { position: absolute; right: 10px; bottom: 10px; display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 .vp-tools button { background: rgba(10, 14, 18, .74); color: #e7ecef; border: 1px solid rgba(255, 255, 255, .18); border-radius: 5px; padding: 4px 9px; font-size: 12px; cursor: pointer; }
 .vp-tools button:hover { border-color: rgba(255, 255, 255, .5); }
+.lbox { position: absolute; inset: 0; pointer-events: none; }
+.lbox::before, .lbox::after { content: ''; position: absolute; left: 0; right: 0; height: 0; background: #000; transition: height .5s cubic-bezier(.2, .7, .2, 1); }
+.lbox::before { top: 0; } .lbox::after { bottom: 0; }
+.viewport.cine .lbox::before, .viewport.cine .lbox::after { height: 8.5%; }
+.viewport.cine .hud { top: calc(8.5% + 8px); }
 .cut-ctl { display: flex; align-items: center; gap: 6px; background: rgba(10, 14, 18, .74); color: #c9d2d8; border: 1px solid rgba(255, 255, 255, .18); border-radius: 5px; padding: 2px 9px; font-size: 12px; }
 .cut-ctl[hidden] { display: none; }
+/* A/B 對照：左 A（釘選）右 B（目前），依階段同步 */
+.viewport.ab #c2dA { display: block; right: 50%; width: 50%; }
+.viewport.ab #c2d { left: 50%; width: 50%; }
+.viewport.ab::after { content: ''; position: absolute; top: 0; bottom: 0; left: calc(50% - 1px); width: 2px; background: #05070a; box-shadow: 0 0 0 1px rgba(255, 255, 255, .08); pointer-events: none; z-index: 2; }
+.ab-lab { display: none; position: absolute; bottom: 46px; z-index: 3; max-width: calc(50% - 24px); padding: 3px 9px; border-radius: 5px; background: rgba(10, 14, 18, .8); box-shadow: 0 0 0 1px rgba(255, 255, 255, .16); color: #e7ecef; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
+.ab-lab b { font-family: var(--f-mono); margin-right: 6px; color: var(--accent); }
+.ab-lab.a { right: calc(50% + 10px); } .ab-lab.b { right: 10px; }
+.viewport.ab .ab-lab { display: block; }
+.vp-tools #abBtn[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.ab-panel { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 8px; background: var(--panel-2); box-shadow: 0 0 0 1px var(--line-2); }
+.ab-panel[hidden] { display: none; }
+.ab-panel .sec-h { margin: 0; }
+.ab-panel table.t { min-width: 0; font-size: 12px; }
+.ab-panel table.t td, .ab-panel table.t th { padding: 4px 6px; white-space: normal; overflow-wrap: anywhere; }
+.ab-panel table.t td:first-child { min-width: 7em; }
+.ab-panel table.t td.dif { white-space: nowrap; }
+.ab-panel table.t th { background: var(--panel-2); }
+.ab-panel td.dif { color: var(--accent); }
+.ab-panel tr.chg td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
+.ab-panel td.txt { max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+body.in-challenge #abBtn { display: none; }
 
 /* ===== 任務模式：獨立介面（作戰命令風格） ===== */
 .msn-strip, .msn-brief, .msn-panel, .msn-params { display: none; }
@@ -127,7 +153,8 @@ body.in-challenge .msn-strip:not([hidden]) { display: flex; align-items: center;
 .msn-strip .shots span { margin-left: 6px; }
 body.in-challenge .msn-brief:not([hidden]) { display: block; margin: 10px; padding: 12px 14px 14px; background: #1d2016; border: 1px solid var(--line-2); border-left: 3px solid var(--accent); border-radius: 4px; font-size: 13px; }
 .op-head { display: flex; justify-content: space-between; gap: 8px; font-family: var(--f-mono); font-size: 11px; letter-spacing: .08em; color: var(--muted); }
-.op-head b { color: var(--accent); }
+.op-head b { color: var(--accent); white-space: nowrap; }
+.op-head span { text-align: right; }
 .msn-brief h2 { margin: 4px 0 8px; font-family: var(--f-display); font-size: 24px; letter-spacing: .04em; line-height: 1.1; text-wrap: balance; }
 .msn-brief h3 { margin: 10px 0 2px; font-size: 11px; letter-spacing: .2em; color: var(--muted); font-weight: 700; }
 .msn-brief p { margin: 0; color: var(--ink-2); text-wrap: pretty; }
@@ -276,7 +303,7 @@ table.t tr.clickable:hover td { background: var(--panel-2); }
 .tip { position: absolute; pointer-events: none; background: var(--panel); border: 1px solid var(--line-2); border-radius: 6px; padding: 6px 8px; font-size: 12px; box-shadow: 0 6px 18px rgba(0, 0, 0, .3); z-index: 90; white-space: nowrap; font-family: var(--f-mono); }
 
 /* ---------- 其他分頁 ---------- */
-.page { position: absolute; inset: 0; overflow-y: auto; padding: 18px max(16px, 3vw) 40px; display: flex; flex-direction: column; gap: 14px; background: var(--bg); }
+.page { position: absolute; inset: 0; z-index: 5; overflow-y: auto; padding: 18px max(16px, 3vw) 40px; display: flex; flex-direction: column; gap: 14px; background: var(--bg); }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
 .card > header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px 10px; border-bottom: 1px solid var(--line); }
 .card > header h2 { margin: 0; font-size: 14px; letter-spacing: .12em; font-weight: 700; color: var(--ink-2); }
@@ -386,6 +413,7 @@ kbd { font-family: var(--f-mono); font-size: 11px; border: 1px solid var(--line-
   <div class="top-actions">
     <button class="btn rec" id="recBtn" aria-pressed="false" title="錄製畫面（MP4）"><span class="dot"></span><span id="recLbl">錄影</span></button>
     <button class="btn" id="shotBtn" title="儲存目前畫面為 PNG">截圖</button>
+    <button class="btn small lang-btn" id="langBtn" translate="no" title="English / 中文" aria-label="Switch language / 切換語言">EN</button>
     <button class="btn icon" id="setBtn" title="設定" aria-label="設定"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
   </div>
 </header>
@@ -473,15 +501,19 @@ kbd { font-family: var(--f-mono); font-size: 11px; border: 1px solid var(--line-
   <!-- 中：靶道 -->
   <section class="stage" aria-label="靶道">
     <div class="viewport" id="viewport">
+      <canvas id="c2dA" aria-label="A/B 對照：釘選的 A" hidden></canvas>
       <canvas id="c2d" aria-label="二維剖面動畫"></canvas>
+      <div class="ab-lab a" id="abLabA"></div><div class="ab-lab b" id="abLabB"></div>
       <canvas id="c3d" aria-label="三維場景" hidden></canvas>
+      <div class="lbox" aria-hidden="true"></div>
       <div class="hud" id="hud" hidden><span class="phase" id="hudPhase">待命</span><span class="clock" id="hudClock">t = 0 µs</span></div>
       <div class="challenge-bar" id="chBar" hidden><b id="chBarTitle"></b><span id="chBarGoal"></span><button class="btn small" id="chBarExit">離開任務</button></div>
       <div class="env-ctl"><label for="envSel">環境</label><select id="envSel" aria-label="測試環境"></select><span id="envNote"></span></div>
       <div class="vp-tools">
         <label class="cut-ctl" id="cutCtl" hidden title="拖曳調整實心與半透明的分界（雙擊回到中線）"><span>半透明</span><input type="range" id="cutRange" min="-100" max="100" step="1" value="0" aria-label="實心與半透明分界位置"><span>實心</span></label>
-        <span id="camBtns" hidden style="display:contents"><button data-cam="impact">撞擊</button><button data-cam="section">剖面</button><button data-cam="oblique">斜視</button><button data-cam="inside">車內</button><button data-cam="chase">追彈</button></span>
+        <span id="camBtns" hidden style="display:contents"><button data-cam="impact">撞擊</button><button data-cam="section">剖面</button><button data-cam="oblique">斜視</button><button data-cam="inside">車內</button><button data-cam="chase">追彈</button><button data-cam="cine" title="電影式重播：自動運鏡（撞擊特寫→剖面→車內→拉遠看車外）">電影</button></span>
         <button id="camAuto" hidden>恢復自動鏡頭</button>
+        <button id="abBtn" aria-pressed="false" title="A/B 對照：把目前這一發釘選為 A，再改參數開火得到 B，左右同步播放並列出差異（2D）">A/B 對照</button>
       </div>
       <div class="meme-flash" id="memeFlash" aria-hidden="true"></div>
       <div class="vp-hint" id="viewHint"></div>
@@ -498,6 +530,8 @@ kbd { font-family: var(--f-mono); font-size: 11px; border: 1px solid var(--line-
       <button class="btn" id="thermalBtn" aria-pressed="false" title="熱影像（T）">熱影像</button>
       <div class="seg" role="group" aria-label="視圖"><button id="v2d" aria-pressed="true">2D</button><button id="v3d" aria-pressed="false">3D</button></div>
       <label class="cb"><input type="checkbox" id="autoRec"> 開火自動錄影</label>
+      <label class="cb" title="之後每一發都打在同一輛車上：彈孔、脫落的 ERA、打斷的格柵、乘員與模組損傷都會累積"><input type="checkbox" id="multiShot"> 連發累積</label>
+      <button class="btn small" id="newVeh" hidden title="清除所有先前命中，換一輛全新的車">換新車</button>
     </div>
   </section>
 
@@ -505,6 +539,7 @@ kbd { font-family: var(--f-mono); font-size: 11px; border: 1px solid var(--line-
   <aside class="dock right" aria-label="命中報告">
     <div class="msn-panel" id="msnPanel" hidden><div id="msnBody"></div><button class="btn small" id="msnHintBtn">再看一則提示</button><p class="msn-wait" id="msnWait"></p></div>
     <div class="dock-panel">
+      <div class="ab-panel" id="abPanel" hidden></div>
       <div class="sec-h"><h2>命中報告</h2><span class="tag mono" id="reportMeta">—</span></div>
       <div class="verdict" id="verdict"><span class="code" id="vCode">—</span><span class="word" id="vWord">尚未射擊</span><span class="sub" id="vSub"></span></div>
       <div class="kills" id="kills"></div>
@@ -561,6 +596,7 @@ kbd { font-family: var(--f-mono); font-size: 11px; border: 1px solid var(--line-
   <div class="box">
     <header><h2 id="setTitle">設定</h2><button class="btn small ghost" id="setClose">關閉</button></header>
     <div class="set-grid">
+      <div class="field"><label for="optLang">語言 · Language</label><select id="optLang" translate="no"><option value="zh">中文（繁體）</option><option value="en">English</option></select></div>
       <div class="field"><label for="optQuality">3D 畫質</label><select id="optQuality"><option value="low">低（無陰影、無輝光）</option><option value="mid">中</option><option value="high">高（柔和陰影、輝光、HDR 環境光）</option></select></div>
       <div class="field"><label for="optFx">特效強度</label><select id="optFx"><option value="lite">簡潔（較少粒子、閃光）</option><option value="full">完整</option></select></div>
       <div class="field"><label for="optVol">音效音量 <output id="optVolOut"></output></label><input type="range" id="optVol" min="0" max="1" step="0.05"></div>
@@ -570,6 +606,7 @@ kbd { font-family: var(--f-mono); font-size: 11px; border: 1px solid var(--line-
         <label class="cb"><input type="checkbox" id="optMenu"> 啟動時顯示主選單</label>
         <label class="cb"><input type="checkbox" id="optXrayAuto"> 後效階段自動切換 X 光</label>
         <label class="cb"><input type="checkbox" id="optLabels"> 一直顯示模組名稱</label>
+        <label class="cb"><input type="checkbox" id="optCineRec"> 開火自動錄影時改用電影鏡頭（3D）</label>
       </div>
     </div>
     <div class="foot"><span class="msg">設定只存在這台電腦的瀏覽器中。</span><button class="btn" id="setReset">重設所有資料</button><button class="btn primary" id="setOk">完成</button></div>
@@ -613,6 +650,7 @@ kbd { font-family: var(--f-mono); font-size: 11px; border: 1px solid var(--line-
 </div>
 <div class="tip" id="tip" hidden></div>
 
+<script src="i18n.js"></script>
 <script src="lib/three/three.min.js"></script>
 <script src="lib/three/examples/CopyShader.js"></script>
 <script src="lib/three/examples/LuminosityHighPassShader.js"></script>

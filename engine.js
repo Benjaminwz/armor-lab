@@ -107,34 +107,67 @@
     return Math.acos(clamp(c, -1, 1));
   }
   E.effTheta = effTheta;
+  /** 第一個「表面」：實體層，或先前命中打穿/挖開但仍在原位的板（引信會在它上面作用） */
+  E.faceIdx = function (subs) { let i = 0; while (i < subs.length && subs[i].kind !== 'mat' && !subs[i].wall) i++; return i; };
 
   /* ---------------- 層展開 ---------------- */
+  /* 先前命中造成的損傷（連發累積，由介面層 damageStack 標註在層上）：
+     L.split = { f, inCrater }：此彈道上該板只剩 f 的有效厚度。前段 (1−f) 以「holeMat 間隙」表示——
+       實體上還在（繪圖照畫、HEAT 引信照樣在其表面作用，故標 wall），但對這一發沒有阻力（已被打穿/挖走/震裂）。
+     L.gone：ERA 磚已起爆脫落、格柵條已斷——整層變成間隙。L.holes：各次彈孔的位置（繪圖用）。 */
   E.expand = function (stack, env) {
     const out = []; let p = 0;
     stack.forEach((L, gi) => {
       const th = effTheta(env, L.rel || 0);
       const c = Math.max(Math.cos(th), 0.03);
       const push = o => {
-        o.group = gi; o.theta = th; o.los = o.tN / c; o.p0 = p; o.p1 = p + o.los; p = o.p1; out.push(o); return o;
+        o.group = gi; o.theta = th; o.los = o.tN / c; o.p0 = p; o.p1 = p + o.los; p = o.p1;
+        if (L.holes && L.holes.length) o.holes = L.holes;
+        out.push(o); return o;
       };
-      if (L.kind === 'plate') push({ kind: 'mat', mat: L.mat, tN: L.t / 1000 });
+      const sp = L.split && L.split.f < 0.98 ? L.split : null;
+      if (L.kind === 'plate') {
+        const t = L.t / 1000;
+        if (!sp) push({ kind: 'mat', mat: L.mat, tN: t });
+        else if (sp.f <= 0.02) push({ kind: 'gap', tN: t, holeMat: L.mat, wall: true });
+        else {
+          push({ kind: 'gap', tN: t * (1 - sp.f), holeMat: L.mat, wall: true, inCrater: !!sp.inCrater, splitPart: true });
+          push({ kind: 'mat', mat: L.mat, tN: t * sp.f, splitBack: true });
+        }
+      }
       else if (L.kind === 'gap') push({ kind: 'gap', tN: L.t / 1000 });
       else if (L.kind === 'era') {
         const e = ERAS[L.model] || ERAS.K1;
-        push({ kind: 'mat', mat: e.plateMat || 'RHA', tN: e.front / 1000, era: 'front', eraModel: L.model });
-        push({ kind: 'mat', mat: 'EXPL', tN: e.expl / 1000, era: 'expl', eraModel: L.model });
-        push({ kind: 'mat', mat: e.plateMat || 'RHA', tN: e.back / 1000, era: 'back', eraModel: L.model });
+        if (L.gone) {
+          push({ kind: 'gap', tN: e.front / 1000, holeMat: e.plateMat || 'RHA', eraGone: 'front', eraModel: L.model });
+          push({ kind: 'gap', tN: e.expl / 1000, holeMat: 'EXPL', eraGone: 'expl', eraModel: L.model });
+          push({ kind: 'gap', tN: e.back / 1000, holeMat: e.plateMat || 'RHA', eraGone: 'back', eraModel: L.model });
+        } else {
+          push({ kind: 'mat', mat: e.plateMat || 'RHA', tN: e.front / 1000, era: 'front', eraModel: L.model });
+          push({ kind: 'mat', mat: 'EXPL', tN: e.expl / 1000, era: 'expl', eraModel: L.model });
+          push({ kind: 'mat', mat: e.plateMat || 'RHA', tN: e.back / 1000, era: 'back', eraModel: L.model });
+        }
       } else if (L.kind === 'nera') {
         const n = Math.max(1, L.n | 0);
+        const holed = sp && sp.f <= 0.35; const f = sp && !holed ? sp.f : 1;
+        // 部分受損：鋼板等效變薄，少掉的厚度放在最前面當成已被挖開
+        if (sp && !holed) push({ kind: 'gap', tN: n * ((+L.t1 || 0) + (+L.t3 || 0)) * (1 - f) / 1000, holeMat: 'RHA', wall: true, inCrater: !!sp.inCrater });
         for (let i = 0; i < n; i++) {
           const nt = (+L.t1 || 0) + (+L.t3 || 0);
-          push({ kind: 'mat', mat: 'RHA', tN: L.t1 / 1000, nera: 'front', neraIdx: i, neraT: nt });
-          push({ kind: 'mat', mat: 'RUBBER', tN: L.t2 / 1000, nera: 'mid', neraIdx: i, neraT: nt });
-          push({ kind: 'mat', mat: 'RHA', tN: L.t3 / 1000, nera: 'back', neraIdx: i, neraT: nt });
+          if (holed) {
+            push({ kind: 'gap', tN: L.t1 / 1000, holeMat: 'RHA', wall: i === 0 });
+            push({ kind: 'gap', tN: L.t2 / 1000, holeMat: 'RUBBER' });
+            push({ kind: 'gap', tN: L.t3 / 1000, holeMat: 'RHA' });
+          } else {
+            push({ kind: 'mat', mat: 'RHA', tN: L.t1 * f / 1000, nera: 'front', neraIdx: i, neraT: nt * f });
+            push({ kind: 'mat', mat: 'RUBBER', tN: L.t2 / 1000, nera: 'mid', neraIdx: i, neraT: nt * f });
+            push({ kind: 'mat', mat: 'RHA', tN: L.t3 * f / 1000, nera: 'back', neraIdx: i, neraT: nt * f });
+          }
           if (L.g > 0 && i < n - 1) push({ kind: 'gap', tN: L.g / 1000, nera: 'gap' });
         }
       } else if (L.kind === 'slat') {
-        push({ kind: 'slat', tN: 0.012 });
+        if (L.gone) push({ kind: 'gap', tN: 0.012, holeMat: 'SLAT', slatGone: true });
+        else push({ kind: 'slat', tN: 0.012 });
         push({ kind: 'gap', tN: (L.standoff || 300) / 1000, slatGap: true });
       }
     });
@@ -297,7 +330,7 @@
         lr.state = s.kind === 'gap' ? 'air' : 'slat';
         lr.vout = rod.v; lr.Lout = rod.L; lr.t1 = t;
         rec.push({ t, p: s.p1, L: rod.L, v: rod.v });
-        prevGap = true; continue;
+        prevGap = !s.inCrater; continue;
       }
       const m = mat(s.mat);
       // 跳彈
@@ -416,7 +449,7 @@
       if (s.kind !== 'mat') {
         t += s.los / Math.max(v, 1); lr.state = s.kind === 'gap' ? 'air' : 'slat'; lr.vout = v; lr.t1 = t;
         res.segments.push({ p0: s.p0, p1: s.p1, v0: v, v1: v, t0: lr.t0, t1: t });
-        prevGap = true; continue;
+        prevGap = !s.inCrater; continue;
       }
       const mm = mat(s.mat);
       const te = teRigid(mm, v, s.backed) * (mm.faceHard ? (capped(ammo.cls) ? 1.03 : 1.25) : 1);
@@ -528,6 +561,7 @@
       }
     };
     while (li < subs.length && subs[li].kind !== 'mat') li++;
+    if (li >= subs.length) p = pEnd; // 沿途全是空孔（先前命中打穿）：射流直接通過
     for (k = 0; k < N && p < pEnd - 1e-9; k++) {
       const v = J.V0 - (k + 0.5) * dv;
       const tArr = (x0 + p) / v;
@@ -614,7 +648,7 @@
     res.standoff = S;
     // 格柵
     let sIdx = 0;
-    while (sIdx < subs.length && subs[sIdx].kind === 'gap') sIdx++;
+    while (sIdx < subs.length && subs[sIdx].kind === 'gap' && !subs[sIdx].wall) sIdx++;
     const first = subs[sIdx];
     if (first && first.kind === 'slat') {
       const pDef = ammo.slatP != null ? ammo.slatP : 0.25;
@@ -631,7 +665,7 @@
       res.notes.push(`格柵未能攔截（攔截機率約 ${(pDef * 100).toFixed(0)}%），彈頭穿過格柵`);
     }
     // 引信於第一個實體表面作用
-    let fi = 0; while (fi < subs.length && subs[fi].kind !== 'mat') fi++;
+    let fi = E.faceIdx(subs);
     if (fi >= subs.length) { res.verdict = 'perforated'; res.margin = 999; return res; }
     const th0 = subs[fi].theta / DEG;
     if (th0 > (ammo.grazeMax || 82)) {

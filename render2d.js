@@ -274,7 +274,7 @@
   R2D.prototype.modState = function (m, t) {
     if (!m) return { s: 0, fire: 0 };
     const reveal = t >= m.tHit;
-    let s = reveal ? m.state : 0, fire = 0;
+    let s = Math.max(m.prior || 0, reveal ? m.state : 0), fire = 0; // prior：先前命中已造成的損壞（連發累積）
     const beh = this.sc.beh;
     if (beh && beh.cookoff && beh.cookoff.m.id === m.id && t >= beh.cookoff.t) fire = t >= beh.cookoff.tBoom ? 2 : 1;
     if (beh && beh.fuelFire && beh.fuelFire.m.id === m.id && t >= beh.fuelFire.t) fire = Math.max(fire, 1);
@@ -288,7 +288,7 @@
     const mods = sc.beh ? sc.beh.modules : sc.hull.modules;
     const hz = sc.hull.D / 2;
     mods.forEach((m, i) => {
-      const st = behind ? this.modState(m, t) : { s: 0, fire: 0 };
+      const st = behind || m.prior ? this.modState(m, t) : { s: 0, fire: 0 };
       const x0 = this.wx(m.min[0]), x1 = this.wx(m.max[0]), y0 = this.wy(m.max[1]), y1 = this.wy(m.min[1]);
       const depth = 1 - Math.min(Math.abs(m.min[2] + m.max[2]) / 2 / hz, 1) * 0.45;
       const K = root.Hull.KIND[m.kind] || {};
@@ -401,18 +401,55 @@
     if (s.era === 'expl') return { dx: 0, dy: 0, dt, gas: true };
     return null;
   };
+  /* ---- 連發累積：先前彈孔 ----
+     s.holes（damageStack 標註）：d 沿板面距本發命中點 (m)；r 孔半徑（垂直彈道；s=1 表示沿板面量測，如脫落的 ERA 磚、斷掉的格柵）；
+     dep 自該層正面起算的深度比例（1＝貫穿）；z 周圍震裂區半徑；cer 陶瓷粉碎。回傳本 sub 上各孔佔的 y 區間與挖到的位置 end。 */
+  R2D.prototype.groupSpans = function () {
+    const res = this.sc.res; if (this._gsR === res) return this._gs;
+    const g = {}; res.subs.forEach(s => { const q = g[s.group] || (g[s.group] = [s.p0, s.p1]); q[0] = Math.min(q[0], s.p0); q[1] = Math.max(q[1], s.p1); });
+    this._gsR = res; this._gs = g; return g;
+  };
+  R2D.prototype.holeBands = function (s) {
+    if (!s.holes || !s.holes.length) return [];
+    const gs = this.groupSpans()[s.group] || [s.p0, s.p1]; const c = Math.cos(s.thS != null ? s.thS : s.theta);
+    const out = [];
+    s.holes.forEach(h => {
+      const yc = h.d * c, w = h.s ? h.r * c : h.r;
+      const end = h.dep >= 0.999 ? s.p1 : Math.min(s.p1, gs[0] + h.dep * (gs[1] - gs[0]));
+      out.push({ a: yc - w, b: yc + w, yc, w, end, h, open: end > s.p0 + 1e-7 });
+    });
+    return out;
+  };
+  /** 把 [lo,hi] 依彈孔切段：每段的實體從 e 開始到 p1（e > p0 表示前段已被挖空） */
+  function matRuns(lo, hi, bands, p0) {
+    const ed = [lo, hi]; bands.forEach(B => { if (B.open && B.b > lo && B.a < hi) ed.push(Math.max(lo, B.a), Math.min(hi, B.b)); });
+    ed.sort((x, y) => x - y);
+    const runs = [];
+    for (let i = 0; i < ed.length - 1; i++) {
+      const a = ed[i], b = ed[i + 1]; if (b - a < 1e-7) continue;
+      const m = (a + b) / 2; let e = p0;
+      bands.forEach(B => { if (B.open && m > B.a && m < B.b) e = Math.max(e, B.end); });
+      const L = runs[runs.length - 1];
+      if (L && Math.abs(L.e - e) < 1e-9 && Math.abs(L.b - a) < 1e-9) L.b = b; else runs.push({ a, b, e });
+    }
+    return runs;
+  }
   R2D.prototype.drawPlates = function (t) {
     const ctx = this.ctx, subs = this.sc.res.subs, k = this.cam.k, xr = this.xray;
     const lo = this.yLo - 0.02, hi = this.yHi + 0.02;
     subs.forEach(s => {
-      if (s.kind === 'gap') return;
+      if (s.kind === 'gap' && !s.holeMat) return;
       const tn = Math.tan(s.thS != null ? s.thS : s.theta);
       let dx = 0, dy = 0; const off = s.era ? this.eraOffset(s, t) : null;
       if (off) { dx = off.dx; dy = off.dy; }
-      if (s.kind === 'slat') {
+      const bands = this.holeBands(s);
+      if (s.kind === 'slat' || s.slatGone) {
         ctx.fillStyle = xr ? XR.dim : '#7c8794';
         const pitch = 0.085, bar = 0.012;
-        for (let y = lo; y < hi; y += pitch) { const x0 = this.lx(s.p0 + y * tn), y0 = this.ly(y); ctx.fillRect(x0 - 1, y0 - bar * k / 2, Math.max(2, (s.p1 - s.p0) * k), Math.max(2, bar * k)); }
+        for (let y = lo; y < hi; y += pitch) {
+          if (bands.some(B => y > B.a && y < B.b)) continue; // 先前命中打斷的格柵條
+          const x0 = this.lx(s.p0 + y * tn), y0 = this.ly(y); ctx.fillRect(x0 - 1, y0 - bar * k / 2, Math.max(2, (s.p1 - s.p0) * k), Math.max(2, bar * k));
+        }
         return;
       }
       if (off && off.gas) {
@@ -426,11 +463,55 @@
         }
         return;
       }
+      if (bands.length) { this.drawHoledSub(s, tn, lo, hi, bands, dx, dy); return; }
       const poly = [[s.p0 + lo * tn + dx, lo + dy], [s.p0 + hi * tn + dx, hi + dy], [s.p1 + hi * tn + dx, hi + dy], [s.p1 + lo * tn + dx, lo + dy]];
       ctx.beginPath(); poly.forEach(([p, y], j) => { const X = this.lx(p), Y = this.ly(y); j ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y); }); ctx.closePath();
       if (xr) { ctx.fillStyle = 'rgba(70,193,240,.13)'; ctx.fill(); ctx.strokeStyle = XR.line; ctx.lineWidth = 1; ctx.stroke(); }
       else { ctx.fillStyle = this.pattern(s.mat); ctx.fill(); ctx.strokeStyle = 'rgba(0,0,0,.6)'; ctx.lineWidth = 1; ctx.stroke(); }
     });
+  };
+  R2D.prototype.drawHoledSub = function (s, tn, lo, hi, bands, dx, dy) {
+    const ctx = this.ctx, xr = this.xray, k = this.cam.k, mat = s.mat || s.holeMat;
+    const quad = (pa, pb, a, b) => { ctx.beginPath(); [[pa + a * tn, a], [pa + b * tn, b], [pb + b * tn, b], [pb + a * tn, a]].forEach(([p, y], j) => { const X = this.lx(p + dx), Y = this.ly(y + dy); j ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y); }); ctx.closePath(); };
+    const runs = matRuns(lo, hi, bands, s.p0);
+    runs.forEach(R => {
+      if (R.e < s.p1 - 1e-7) {
+        quad(R.e, s.p1, R.a, R.b);
+        if (xr) { ctx.fillStyle = 'rgba(70,193,240,.13)'; ctx.fill(); ctx.strokeStyle = XR.line; ctx.lineWidth = 1; ctx.stroke(); }
+        else { ctx.fillStyle = this.pattern(mat); ctx.fill(); ctx.strokeStyle = 'rgba(0,0,0,.6)'; ctx.lineWidth = 1; ctx.stroke(); }
+      }
+    });
+    // 彈孔內壁：燒黑的孔道（脫落的 ERA 磚／格柵是整塊不見，不畫）
+    bands.forEach(B => {
+      if (!B.open || B.h.s) return;
+      const a = Math.max(lo, B.a), b = Math.min(hi, B.b); if (b <= a) return;
+      quad(s.p0, B.end, a, b);
+      if (xr) { ctx.fillStyle = 'rgba(255,190,90,.10)'; ctx.fill(); ctx.setLineDash([3, 3]); ctx.strokeStyle = 'rgba(255,190,90,.55)'; ctx.lineWidth = 1; ctx.stroke(); ctx.setLineDash([]); }
+      else { ctx.fillStyle = '#070809'; ctx.fill(); ctx.strokeStyle = 'rgba(70,46,30,.8)'; ctx.lineWidth = Math.max(1, 0.002 * k); ctx.stroke(); }
+    });
+    // 震裂區：孔壁向外的裂紋（陶瓷是整片粉碎）
+    if (xr) return;
+    ctx.save(); ctx.strokeStyle = 'rgba(0,0,0,.6)'; ctx.lineWidth = 1;
+    bands.forEach((B, bi) => {
+      const z = B.h.z || 0; if (z <= B.w + 1e-4 || B.h.s) return;
+      const n = B.h.cer ? 9 : 4;
+      if (B.h.cer) { quad(s.p0, s.p1, Math.max(lo, B.yc - z), Math.min(hi, B.yc + z)); ctx.fillStyle = 'rgba(20,18,16,.22)'; ctx.fill(); }
+      [-1, 1].forEach(sd => {
+        for (let j = 0; j < n; j++) {
+          const hs = hash(bi * 97 + j * 13 + (sd > 0 ? 5 : 0) + s.group * 31);
+          let p = s.p0 + (s.p1 - s.p0) * (0.1 + 0.8 * hs), y = B.yc + sd * B.w;
+          const L = (z - B.w) * (0.35 + 0.65 * hash(hs * 71 + j)); const steps = 4;
+          ctx.beginPath(); ctx.moveTo(this.lx(p + y * tn + dx), this.ly(y + dy));
+          for (let q = 1; q <= steps; q++) {
+            y += sd * L / steps; p += (hash(hs * 13 + q) - 0.5) * (s.p1 - s.p0) * 0.35; p = clamp(p, s.p0, s.p1);
+            if (y < lo || y > hi) break;
+            ctx.lineTo(this.lx(p + y * tn + dx), this.ly(y + dy));
+          }
+          ctx.stroke();
+        }
+      });
+    });
+    ctx.restore();
   };
   R2D.prototype.penDepthAt = function (t) {
     const res = this.sc.res;
@@ -451,7 +532,7 @@
     if (res.cls === 'KE') w = (a.D / 1000) * 2.2; else if (res.cls === 'CE') w = (a.CD / 1000) * 0.18; else w = ((a.dc || a.d) / 1000) * 1.08;
     const hw = Math.max(1.2, w * k / 2);
     res.subs.forEach(s => {
-      if (s.kind !== 'mat' || s.p0 >= d) return;
+      if ((s.kind !== 'mat' && !s.holeMat) || s.p0 >= d) return;
       const x0 = this.lx(s.p0), x1 = this.lx(Math.min(s.p1, d));
       ctx.fillStyle = this.xray ? 'rgba(255,190,90,.55)' : '#050607'; ctx.fillRect(x0, -hw, x1 - x0, hw * 2);
     });
@@ -524,7 +605,7 @@
   };
   /** 碰撞體積＝模型體積：彈體只能出現在「第一層板面之前」、「已侵蝕的彈坑通道」與「最後一層之後」 */
   R2D.prototype.firstFace = function () {
-    const res = this.sc.res; return res.subs.find(s => s.kind === 'mat' || (s.kind === 'slat' && res.verdict === 'slat'));
+    const res = this.sc.res; return res.subs.find(s => s.kind === 'mat' || s.wall || (s.kind === 'slat' && res.verdict === 'slat'));
   };
   R2D.prototype.projClip = function (t) {
     const sc = this.sc, res = sc.res, a = sc.ammo, subs = res.subs;
@@ -804,7 +885,7 @@
   R2D.prototype.drawJet = function (t) {
     const ctx = this.ctx, sc = this.sc, res = sc.res, a = sc.ammo, k = this.cam.k;
     const CD = a.CD / 1000, S = res.standoff || 2 * CD;
-    let fi = 0; while (fi < res.subs.length && res.subs[fi].kind !== 'mat') fi++;
+    let fi = 0; while (fi < res.subs.length && res.subs[fi].kind !== 'mat' && !res.subs[fi].wall) fi++;
     const p0 = res.subs[fi] ? res.subs[fi].p0 : 0;
     const J = res.jet; const x0 = J.x0;
     const els = J.els; const tb = J.tb; const dv = (J.J.V0 - J.J.Vt) / 320;
@@ -1022,9 +1103,10 @@
   /* ---------------- 乘員 ---------------- */
   R2D.prototype.crewSev = function (i, t) {
     const sc = this.sc, ev = sc.beh && sc.beh.crew[i];
-    if (!ev || !/behind|cool|end/.test(this.state.phase)) return 0;
-    let sev = 0;
-    if (t >= ev.tFirst) sev = ev.sevDirect;
+    if (!ev) return 0;
+    if (!/behind|cool|end/.test(this.state.phase)) return ev.prior || 0;
+    let sev = ev.prior || 0;
+    if (t >= ev.tFirst) sev = Math.max(sev, ev.sevDirect);
     if (ev.tLate != null && t >= ev.tLate) sev = Math.max(sev, ev.sev);
     return sev;
   };

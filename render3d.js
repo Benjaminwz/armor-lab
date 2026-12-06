@@ -247,6 +247,7 @@
     for (let i = 0; i < 40; i++) { const s = new T.Sprite(new T.SpriteMaterial({ map: fl, blending: T.AdditiveBlending, depthWrite: false, transparent: true })); s.visible = false; this.world.add(s); this.moduleFire.push(s); }
     this.buildBehind();
     this.buildSceneFx();
+    this.buildExtFx();
     this.shells = []; this.makeShockMat();
     // 空氣粒子（多邊形內）
     const b = hull.bounds; this.airBase = []; for (let i = 0; this.airBase.length < 1400 && i < 9000; i++) { const x = b.x0 + hash(i * 3 + 1) * (b.x1 - b.x0), y = b.y0 + hash(i * 3 + 2) * (b.y1 - b.y0); if (root.Hull.inside(hull, x, y)) this.airBase.push([x, y, (hash(i * 3 + 3) - 0.5) * hull.D]); }
@@ -295,7 +296,7 @@
       im.castShadow = solid; im.receiveShadow = true; g.add(im);
     });
     const C = { g, add2, addI, pair, ext, extG };
-    this.barrel = null; this.barrel2 = null;
+    this.barrel = null; this.barrel2 = null; this.hatches = []; this.blowPanels = []; this.turretTop = null;
     poly.forEach((p, i) => {
       const q = poly[(i + 1) % poly.length]; const ed = p.edge; if (ed.k === 'plate') return;
       const t = Math.max(ed.t, 0.02); const dx = q.x - p.x, dy = q.y - p.y; const L = Math.hypot(dx, dy);
@@ -319,16 +320,25 @@
       add2(scaleUV(new T.BoxGeometry(xr - top.x, top.y + 0.05, 2 * (hz + 0.05)), 2, 2), ext, extG, m => { m.position.set((xr + top.x) / 2, (top.y + 0.05) / 2 - 0.03, 0); }); this.bayX = xr;
       this.buildDeck(C, top, xr);
     } else this.bayX = h.bounds.x1;
-    // 砲塔尾艙（車外隔離彈艙）：裝甲外殼＋頂部洩壓板接縫
+    const shell = ex.track ? (SHELL[h.id] || SHELL._) : null; this.cheekW = shell ? shell.w : 0;
+    // 砲塔尾艙（車外隔離彈艙）：裝甲外殼＋頂部洩壓板（可被殉爆掀飛）
+    this.blowPanels = [];
     (h.modules || []).filter(m => m.outside && m.stow === 'bustle').forEach(m => {
-      const t = 0.03, sx = m.max[0] - m.min[0] + 2 * t, sy = m.max[1] - m.min[1] + 2 * t, sz = m.max[2] - m.min[2] + 2 * t;
+      const t = 0.03, sx = m.max[0] - m.min[0] + 2 * t, sy = m.max[1] - m.min[1] + 2 * t;
+      const sz = Math.max(m.max[2] - m.min[2] + 2 * t, 2 * (hz + this.cheekW * 0.8));
       const cx = (m.min[0] + m.max[0]) / 2, cy = (m.min[1] + m.max[1]) / 2, cz = (m.min[2] + m.max[2]) / 2;
       add2(scaleUV(new T.BoxGeometry(sx, sy, sz), sx / 1.2, sz / 1.2), ext, extG, o => o.position.set(cx, cy, cz));
       const [sm, smG] = pair(new T.MeshStandardMaterial({ color: 0x151816, roughness: 0.9, metalness: 0.3 }));
       for (let k = 1; k < 4; k++) add2(new T.BoxGeometry(sx * 0.92, 0.004, 0.012), sm, smG, o => o.position.set(cx, cy + sy / 2 + 0.002, cz - sz / 2 + k * sz / 4));
       add2(new T.BoxGeometry(0.012, 0.004, sz * 0.92), sm, smG, o => o.position.set(cx, cy + sy / 2 + 0.002, cz));
+      // 洩壓板：四片獨立網格，記錄起來供殉爆動畫使用
+      for (let k = 0; k < 4; k++) {
+        const pz = cz - sz / 2 + (k + 0.5) * sz / 4, n0 = g.children.length;
+        add2(scaleUV(new T.BoxGeometry(sx * 0.9, 0.018, sz / 4 - 0.02), 0.6, 0.3), ext, extG, o => o.position.set(cx, cy + sy / 2 + 0.01, pz));
+        this.blowPanels.push({ id: m.id, k, x: cx, y: cy + sy / 2 + 0.01, z: pz, meshes: g.children.slice(n0) });
+      }
     });
-    if (ex.track) { this.buildRunningGear(C); this.buildTopDetails(C); }
+    if (ex.track) { this.buildRunningGear(C); this.buildShell(C, shell); this.buildTopDetails(C); }
     if (ex.gun) this.buildGun(C);
     const lm = new T.LineBasicMaterial({ color: 0x46c1f0, transparent: true, opacity: 0.9 });
     const pts = []; [hz, -hz].forEach(z => poly.forEach((p, i) => { const q = poly[(i + 1) % poly.length]; pts.push(p.x, p.y, z, q.x, q.y, z); }));
@@ -427,13 +437,81 @@
     const links = [];
     for (let k = 0; k < nl; k++) { const s = k * pitch, P = at(s), Pa = at(s - pitch / 2), Pb = at(s + pitch / 2); const rz = Math.atan2(Pb[1] - Pa[1], Pb[0] - Pa[0]); [-1, 1].forEach(sd => links.push({ x: P[0], y: P[1], z: sd * (hz + 0.28), rz, sx: pitch / p0 })); }
     C.addI(wheelG, paint, null, wheels); C.addI(tireG, rub, null, tires); C.addI(gearG, steel, null, gears); C.addI(hubG, paint, null, hubs); C.addI(linkG, steel, null, links);
-    // 分段側裙、擋泥板、置物箱
+    // 分段側裙（擋泥板與置物箱由 buildShell 的側翼負責）
     const K = Math.max(3, Math.round(L / 1.15)), pw = L / K;
     [-1, 1].forEach(sd => {
       for (let k = 0; k < K; k++) C.add2(scaleUV(new T.BoxGeometry(pw - 0.014, 0.42, 0.025), pw / 1.2, 0.35), C.ext, C.extG, m => m.position.set(nose + pw * (k + 0.5), 0.035, sd * (hz + 0.6)));
-      C.add2(scaleUV(new T.BoxGeometry(L + 0.04, 0.02, 0.58), L / 1.2, 0.5), C.ext, C.extG, m => m.position.set(nose + L / 2, 0.256, sd * (hz + 0.33)));
-      [0.36, 0.5].forEach(f => C.add2(scaleUV(new T.BoxGeometry(0.62, 0.26, 0.44), 0.5, 0.25), C.ext, C.extG, m => m.position.set(nose + L * f, 0.396, sd * (hz + 0.33))));
     });
+    this.trackNose = nose;
+  };
+  /* 車體外殼樣式：w＝砲塔外殼自車體側板向外延伸的寬度（m） */
+  const SHELL = {
+    mbt_west: { style: 'wedge', w: 0.42 }, turret: { style: 'wedge', w: 0.42 },
+    mbt_east: { style: 'cast', w: 0.4 }, ww2: { style: 'cast', w: 0.2 },
+    ifv: { style: 'wedge', w: 0.1 }, _: { style: 'none', w: 0 }
+  };
+  /** 外輪廓 out 在 x 處的垂直範圍 */
+  function spanAt(out, x) {
+    let lo = Infinity, hi = -Infinity;
+    out.forEach((p, i) => {
+      const q = out[(i + 1) % out.length]; const x0 = Math.min(p.x, q.x), x1 = Math.max(p.x, q.x);
+      if (x < x0 - 1e-9 || x > x1 + 1e-9) return;
+      if (x1 - x0 < 1e-6) { lo = Math.min(lo, p.y, q.y); hi = Math.max(hi, p.y, q.y); return; }
+      const y = p.y + (q.y - p.y) * (x - p.x) / (q.x - p.x); lo = Math.min(lo, y); hi = Math.max(hi, y);
+    });
+    return [lo, hi];
+  }
+  /** 側翼（履帶上方的車體外伸部分）與砲塔兩側外殼：純外觀，車內剖面與計算不變 */
+  R3D.prototype.buildShell = function (C, shell) {
+    const T = this.T, h = this.sc.hull, hz = h.D / 2, poly = h.poly, out = h.outer;
+    let yRoof = Infinity;
+    poly.forEach((p, i) => { const q = poly[(i + 1) % poly.length], e = p.edge; if (e.k === 'roof' && e.on[1] > 0.9) yRoof = Math.min(yRoof, Math.max(p.y, q.y) + e.t); });
+    if (!isFinite(yRoof)) return;
+    const yF = 0.256, SW = 0.6, xo0 = Math.min(...out.map(p => p.x)), xo1 = Math.max(...out.map(p => p.x)), xb = Math.max(this.bayX || xo1, xo1);
+    const fw = poly.find(p => p.k === 'fw'); const yBay = fw ? fw.y + 0.02 : yRoof;
+    const xs = new Set(out.map(p => p.x)); for (let x = xo0; x < xb; x += 0.04) xs.add(+x.toFixed(4)); xs.add(xb);
+    const top = [], bot = [], tur = [];
+    [...xs].filter(x => x >= xo0 && x <= xb).sort((a, b) => a - b).forEach(x => {
+      let lo, hi;
+      if (x <= xo1 + 1e-6) { const s = spanAt(out, x); lo = Math.max(yF, s[0]); hi = Math.min(yRoof, s[1]); if (s[1] > yRoof + 0.05) tur.push([x, s[1]]); }
+      else { lo = yF; hi = yBay; }
+      if (hi - lo > 0.01) { top.push([x, hi]); bot.push([x, lo]); }
+    });
+    if (top.length > 2) {
+      const sh = new T.Shape(); top.concat(bot.reverse()).forEach(([x, y], i) => (i ? sh.lineTo(x, y) : sh.moveTo(x, y)));
+      const g = new T.ExtrudeGeometry(sh, { depth: SW, bevelEnabled: false }); scaleUV(g, 1 / 1.2, 1 / 1.2);
+      [-1, 1].forEach(sd => C.add2(g, C.ext, C.extG, m => { m.position.z = sd > 0 ? hz + 0.002 : -(hz + 0.002 + SW); }));
+      // 側翼外緣的焊道與上緣護條
+      const [bm, bmG] = C.pair(new T.MeshStandardMaterial({ color: 0x3a4232, roughness: 0.8, metalness: 0.45 }));
+      [-1, 1].forEach(sd => C.add2(new T.BoxGeometry(xb - xo0, 0.016, 0.03), bm, bmG, m => m.position.set((xo0 + xb) / 2, yRoof - 0.008, sd * (hz + SW - 0.01))));
+    }
+    // 置物箱：放在引擎甲板兩側的側翼頂面（避開砲塔）
+    const txs = tur.map(p => p[0]); const tx0 = txs.length ? Math.min(...txs) : Infinity, tx1 = txs.length ? Math.max(...txs) : -Infinity;
+    const bx0 = Math.max(tx1 + 0.35, xb - 1.9), bx1 = xb - 0.25;
+    if (bx1 - bx0 > 0.5) [-1, 1].forEach(sd => { const n = Math.max(1, Math.floor((bx1 - bx0) / 0.75)), w = (bx1 - bx0) / n; for (let k = 0; k < n; k++) C.add2(scaleUV(new T.BoxGeometry(w - 0.05, 0.22, 0.42), 0.5, 0.25), C.ext, C.extG, m => m.position.set(bx0 + w * (k + 0.5), Math.min(yRoof, yBay) + 0.11, sd * (hz + 0.33))); });
+    // 砲塔外殼：自車體側板向外放樣，西式為平板楔形、蘇式與二戰為鑄造圓弧
+    if (!shell || shell.w <= 0 || tur.length < 3) return;
+    const pts = tur.slice(); const xa = pts[0][0], xz = pts[pts.length - 1][0];
+    const prof = pts.concat([[xz, yRoof], [xa, yRoof]]); // 封閉輪廓（逆時針不保證；兩側皆用雙面材質）
+    const H = Math.max(...pts.map(p => p[1])) - yRoof, xc = (xa + xz) / 2, w = shell.w;
+    const rings = [];
+    if (shell.style === 'cast') {
+      const N = 7; for (let k = 0; k <= N; k++) { const a = k / N * Math.PI / 2, s = Math.cos(a); rings.push(prof.map(([x, y]) => [xc + (x - xc) * (0.5 + 0.5 * s), yRoof + (y - yRoof) * (0.32 + 0.68 * s), hz + w * Math.sin(a)])); }
+    } else {
+      [0, 1].forEach(u => rings.push(prof.map(([x, y]) => { const yn = H > 0 ? (y - yRoof) / H : 0; return [x + (x < xc ? 0.1 * u * (0.4 + yn) : -0.03 * u), yRoof + (y - yRoof) * (1 - 0.06 * u), hz + w * u * (1 - 0.16 * yn)]; })));
+    }
+    const n = prof.length, pos = [], idx = [];
+    rings.forEach(r => r.forEach(([x, y, z]) => pos.push(x, y, z)));
+    for (let k = 0; k < rings.length - 1; k++) for (let i = 0; i < n; i++) { const a = k * n + i, b = k * n + (i + 1) % n, c2 = (k + 1) * n + (i + 1) % n, d = (k + 1) * n + i; idx.push(a, b, c2, a, c2, d); }
+    const last = rings[rings.length - 1], base = (rings.length - 1) * n;
+    const tri = T.ShapeUtils.triangulateShape(last.map(([x, y]) => new T.Vector2(x, y)), []);
+    tri.forEach(([a, b, c2]) => idx.push(base + a, base + b, base + c2));
+    let geo = new T.BufferGeometry(); geo.setAttribute('position', new T.Float32BufferAttribute(pos, 3)); geo.setIndex(idx);
+    const uv = []; for (let i = 0; i < pos.length; i += 3) uv.push((pos[i] + pos[i + 2]) / 1.2, pos[i + 1] / 1.2); geo.setAttribute('uv', new T.Float32BufferAttribute(uv, 2));
+    if (shell.style !== 'cast') geo = geo.toNonIndexed();
+    geo.computeVertexNormals();
+    [1, -1].forEach(sd => C.add2(geo, C.ext, C.extG, m => { m.scale.z = sd; }));
+    this.turretX = [xa, xz]; this.turretTop = yRoof + H;
   };
   /** 引擎甲板：散熱百葉（斜置葉片）、檢修蓋板與吊環；車尾尾燈與排氣口 */
   R3D.prototype.buildDeck = function (C, top, xr) {
@@ -498,12 +576,15 @@
     const P = C.ext, PG = C.extG;
     const cyl = (r, hh, seg) => new T.CylinderGeometry(r, r, hh, seg || 20);
     const put = (geo, mS, mG, x, y, z, rx, ry, rz) => C.add2(geo, mS, mG, m => { m.position.set(x, y, z); m.rotation.set(rx || 0, ry || 0, rz || 0); });
+    // 艙蓋（殉爆時會被掀飛）：記錄網格與原位
+    this.hatches = [];
+    const lid = (geo, x, y, z, yo) => { const n0 = C.g.children.length; put(geo, P, PG, x, y, z); this.hatches.push({ x, y, z, yo: yo || y, meshes: C.g.children.slice(n0) }); };
     (h.crew || []).forEach(cr => {
       const R0 = this.roofAt(cr.x); if (!R0 || R0.x1 - R0.x0 < 0.5) return;
       const x = clamp(cr.x, R0.x0 + 0.27, R0.x1 - 0.27), z = clamp(cr.z || 0, -(hz - 0.34), hz - 0.34); const RX = this.roofAt(x); if (!RX) return; const y = RX.y;
       if (cr.role === 'commander') {
         put(cyl(0.31, 0.15, 30), P, PG, x, y + 0.075, z);
-        put(cyl(0.25, 0.035, 26), P, PG, x + 0.02, y + 0.168, z);
+        lid(cyl(0.25, 0.035, 26), x + 0.02, y + 0.168, z, y + 0.15);
         for (let k = 0; k < 6; k++) { const an = k / 6 * Math.PI * 2 + Math.PI; put(new T.BoxGeometry(0.06, 0.06, 0.1), gl, glG, x + Math.cos(an) * 0.3, y + 0.1, z + Math.sin(an) * 0.3, 0, -an, 0); }
         put(cyl(0.024, 0.14, 10), dm, dmG, x + 0.25, y + 0.17, z, Math.PI / 2);
       } else if (cr.role === 'gunner') {
@@ -511,7 +592,7 @@
         put(new T.BoxGeometry(0.02, 0.15, 0.22), gl, glG, x - 0.305, y + 0.14, z);
         put(new T.BoxGeometry(0.06, 0.02, 0.32), P, PG, x - 0.33, y + 0.235, z);
       } else {
-        put(cyl(0.25, 0.04, 28), P, PG, x, y + 0.02, z);
+        lid(cyl(0.25, 0.04, 28), x, y + 0.02, z, y);
         put(new T.TorusGeometry(0.06, 0.009, 6, 12, Math.PI), dm, dmG, x - 0.08, y + 0.04, z);
         put(cyl(0.022, 0.16, 10), dm, dmG, x + 0.24, y + 0.03, z, Math.PI / 2);
         if (cr.role === 'driver') { const dx = Math.min(0.32, x - R0.x0 - 0.05); [-0.15, 0, 0.15].forEach(dz => put(new T.BoxGeometry(0.07, 0.07, 0.12), gl, glG, x - dx, y + 0.035, z + dz)); }
@@ -539,6 +620,21 @@
       put(new T.BoxGeometry(0.05, 0.08, 0.03), dm, dmG, x + 0.02, y - 0.055, z);
     });
     if (A.y < 0.8) [-1, 1].forEach(sd => put(new T.TorusGeometry(0.055, 0.017, 8, 16), dm, dmG, A.x - 0.05, Math.max(A.y - 0.06, 0.08), sd * (hz - 0.35), 0, Math.PI / 2, 0));
+    // 車型特徵：蘇式車尾外掛燃料桶、主砲右側紅外線探照燈
+    if (h.id === 'mbt_east') {
+      const fw = poly.find(p => p.k === 'fw'), yT = fw ? fw.y : 0.9, xr = this.bayX;
+      [-1, 1].forEach(sd => {
+        put(new T.CylinderGeometry(0.28, 0.28, 0.82, 22), P, PG, xr + 0.31, yT - 0.16, sd * 0.5, Math.PI / 2);
+        [-0.3, 0.3].forEach(o => put(new T.TorusGeometry(0.283, 0.012, 6, 24), dm, dmG, xr + 0.31, yT - 0.16, sd * 0.5 + o));
+        put(new T.BoxGeometry(0.06, 0.08, 0.7), dm, dmG, xr + 0.03, yT - 0.16, sd * 0.5);
+      });
+      const tf = poly.find(p => p.k === 'turret'), gy = h.ext.gun ? h.ext.gun.y : 1.2;
+      if (tf) {
+        put(new T.CylinderGeometry(0.15, 0.15, 0.24, 22), dm, dmG, tf.x + 0.02, gy + 0.22, -0.62, 0, 0, Math.PI / 2);
+        put(new T.CylinderGeometry(0.13, 0.13, 0.01, 22), lens, lensG, tf.x - 0.105, gy + 0.22, -0.62, 0, 0, Math.PI / 2);
+        put(new T.BoxGeometry(0.1, 0.12, 0.06), dm, dmG, tf.x + 0.12, gy + 0.08, -0.62);
+      }
+    }
   };
   /* ----- 裝甲層：可變形網格（彈孔、入口唇、背面隆起、花瓣狀撕裂、彈坑內壁） -----
      變形量全部取自材料場 ArmorField 的物理量：每層彈坑半徑（空腔膨脹 / Szendrei–Held）、
@@ -550,20 +646,30 @@
     return [...out].sort((x, y) => x - y);
   }
   R3D.prototype.buildArmor = function () {
-    const T = this.T, sc = this.sc, res = sc.res, hz = sc.hull.D / 2 + 0.12;
-    this.slabs = []; this.plates = [];
+    // 裝甲板寬度：履帶車輛涵蓋到側翼外緣（砲塔正面則到砲塔外殼外緣），其餘略寬於車體
+    const T = this.T, sc = this.sc, res = sc.res, ext = sc.hull.ext || {};
+    const hz = sc.hull.D / 2 + (ext.track ? (sc.hull.id === 'turret' ? (this.cheekW || 0) + 0.06 : 0.62) : 0.12);
+    this.slabs = []; this.plates = []; this.holed = []; this.decals = [];
     const lo = this.yLo, hi = this.yHi; const F = sc.field && sc.field.ok ? sc.field : null;
+    const HB = Object.assign(Object.create(root.Render2D.prototype), { sc }); // 先前彈孔的區間計算與 2D 共用
     const glowMat = new T.MeshBasicMaterial({ vertexColors: true, transparent: true, blending: T.AdditiveBlending, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1 });
     this.glowMat = glowMat;
     res.subs.forEach((s, si) => {
-      if (s.kind === 'gap') return;
+      if (s.kind === 'gap' && !s.holeMat) return;
       const th = s.thS != null ? s.thS : s.theta; const tn = Math.tan(th); const len = (hi - lo) / Math.max(Math.cos(th), 0.05);
       const ym = (lo + hi) / 2;
-      if (s.kind === 'slat') {
+      const bands = HB.holeBands(s);
+      if (s.kind === 'slat' || s.slatGone) {
         const g = new T.Group(); const mat = new T.MeshStandardMaterial({ color: 0x7c8794, metalness: 0.7, roughness: 0.45 });
-        for (let y = lo; y <= hi; y += 0.085) { const bar = new T.Mesh(new T.BoxGeometry(0.012, 0.012, 2 * hz), mat); bar.position.set(s.p0 + y * tn, y, 0); bar.castShadow = true; g.add(bar); }
+        const bar = (y, z0, z1) => { const b = new T.Mesh(new T.BoxGeometry(0.012, 0.012, z1 - z0), mat); b.position.set(s.p0 + y * tn, y, (z0 + z1) / 2); b.castShadow = true; g.add(b); };
+        for (let y = lo; y <= hi; y += 0.085) {
+          // 先前命中打斷的格柵條：中段約 0.6 m 斷掉，斷口向內彎
+          if (bands.some(B => y > B.a && y < B.b)) { bar(y, -hz, -0.3); bar(y, 0.3, hz); continue; }
+          bar(y, -hz, hz);
+        }
         this.shotIn.add(g); this.slabs.push({ s, obj: g }); return;
       }
+      if (s.holeMat) { this.buildHoledSlab(s, th, tn, len, ym, hz, bands); return; }
       const m = root.DATA.MATS[s.mat] || root.DATA.MATS.RHA;
       const side = surfMat(this, T, m); side.side = T.DoubleSide; side.__op = side.opacity; side.__glass = side.transparent;
       const sideG = side.clone(); sideG.transparent = true; sideG.opacity = Math.min(side.opacity, 0.18); sideG.depthWrite = false; sideG.__ghost = true;
@@ -623,8 +729,103 @@
       cut.side = T.DoubleSide;
       P.cap = new T.Mesh(new T.BufferGeometry(), cut); P.cap.visible = false; P.cap.receiveShadow = true; piv.add(P.cap);
       this.plates.push(P);
-      this.slabs.push({ s, obj: piv, base: piv.position.clone(), plate: P, mats: [side, sideG] });
+      const slab = { s, obj: piv, base: piv.position.clone(), plate: P, mats: [side, sideG] };
+      this.slabs.push(slab);
+      // 先前命中的彈孔（不在本發彈道上的）：正面焦黑孔口；貫穿者背面也有出口
+      bands.forEach(B => {
+        if (!B.open || B.h.s || Math.abs(B.yc) < B.w * 0.6) return;
+        const ry = B.h.r / Math.max(Math.cos(th), 0.25);
+        this.addDecal(slab, B.h.d, B.h.r / 0.6, -1e9, 1, 1e-9, { tex: 'hole', ry: ry / 0.6 });
+        if (B.end >= s.p1 - 1e-6) this.addDecal(slab, B.h.d, B.h.r * 1.25 / 0.6, -1e9, 1, 1e-9, { tex: 'hole', ry: ry * 1.25 / 0.6, back: true });
+      });
     });
+    // 入口焦痕：貼在第一塊非 ERA 板的正面（ERA 本身起爆後就飛走了）
+    const sl0 = this.slabs.find(sl => (sl.s.kind === 'mat' || sl.s.holeMat) && !sl.s.era && !sl.s.eraGone && !sl.s.slatGone);
+    const a = sc.ammo || {}, v = res.verdict, seq = sc.seq || {};
+    if (sl0 && v !== 'slat' && v !== 'fuze' && v !== 'defeated') {
+      const cal = root.PG ? root.PG.calOf(a) : 0.1;
+      let Rs, op, t0 = 0;
+      if (res.cls === 'CE') { Rs = Math.max(0.12, 3.2 * (a.CD || 80) / 1000); op = 0.95; t0 = seq.tDet != null ? seq.tDet : 0; }
+      else if (res.cls === 'HESH') { Rs = Math.max(0.14, 2.8 * cal); op = 0.95; t0 = seq.tContact != null ? Math.min(seq.tContact, 0) : 0; }
+      else if (res.cls === 'KE') { Rs = Math.max(0.08, 5 * (a.D || 25) / 1000); op = 0.85; }
+      else { Rs = Math.max(0.08, 2 * cal); op = 0.85; }
+      if (v === 'ricochet') { Rs *= 0.7; op *= 0.6; }
+      this.addDecal(sl0, 0, Rs, t0, op, res.cls === 'CE' || res.cls === 'HESH' ? 3e-4 : 6e-4);
+    }
+    // 先前命中的焦痕（連發累積）：貼在最外層表面
+    const slF = this.slabs.find(sl => (sl.s.kind === 'mat' || sl.s.holeMat) && !sl.s.era && !sl.s.eraGone && !sl.s.slatGone);
+    if (slF && slF.s.holes) slF.s.holes.forEach(h => { if (!h.s && h.soot) this.addDecal(slF, h.d, h.soot, -1e9, 0.85, 1e-9); });
+  };
+  /** 先前命中已打穿／挖開的板（連發累積）：靜態板，帶真正的孔（ExtrudeGeometry 的 holes） */
+  R3D.prototype.buildHoledSlab = function (s, th, tn, len, ym, hz, bands) {
+    const T = this.T, m = root.DATA.MATS[s.holeMat] || root.DATA.MATS.RHA;
+    const side = surfMat(this, T, m); side.side = T.DoubleSide; side.__op = side.opacity; side.__glass = side.transparent;
+    const sideG = side.clone(); sideG.transparent = true; sideG.opacity = Math.min(side.opacity, 0.18); sideG.depthWrite = false; sideG.__ghost = true;
+    const CP = this.cutPlanes(); side.clippingPlanes = [CP.s]; sideG.clippingPlanes = [CP.g];
+    const piv = new T.Group(); piv.position.set((s.p0 + s.p1) / 2 + ym * tn, ym, 0); piv.rotation.z = -th; this.shotIn.add(piv);
+    const ct = Math.cos(th), sn = Math.sin(th);
+    const fy = (s.p0 - piv.position.x) * sn + (0 - piv.position.y) * ct; // 彈道與正面交點（沿板面座標）
+    const tN = Math.max(s.tN, 0.0015), Y = len / 2 - 0.004, Z = hz - 0.004;
+    // 孔：沿板面拉長的橢圓（垂直彈道的圓孔斜切板面）；脫落的 ERA 磚是方形缺口。重疊的孔合併
+    let holes = [];
+    bands.forEach(B => {
+      if (!B.open) return; const h = B.h;
+      const cy = fy + h.d, ay = h.s ? h.r : h.r / Math.max(ct, 0.2), az = h.s ? Math.min(h.sz || 0.2, Z) : Math.min(h.r, Z);
+      const a = Math.max(-Y, cy - ay), b = Math.min(Y, cy + ay); if (b - a < 0.002) return;
+      holes.push({ a, b, az, sq: !!h.s });
+    });
+    holes.sort((p, q) => p.a - q.a);
+    holes = holes.reduce((o, H) => { const L = o[o.length - 1]; if (L && H.a < L.b + 0.002) { L.b = Math.max(L.b, H.b); L.az = Math.max(L.az, H.az); L.sq = L.sq || H.sq; } else o.push(Object.assign({}, H)); return o; }, []);
+    const sh = new T.Shape(); sh.moveTo(-len / 2, -hz); sh.lineTo(len / 2, -hz); sh.lineTo(len / 2, hz); sh.lineTo(-len / 2, hz); sh.closePath();
+    holes.forEach(H => {
+      const p = new T.Path(), cy = (H.a + H.b) / 2, ay = (H.b - H.a) / 2;
+      if (H.sq) { p.moveTo(H.a, -H.az); p.lineTo(H.b, -H.az); p.lineTo(H.b, H.az); p.lineTo(H.a, H.az); p.closePath(); }
+      else p.absellipse(cy, 0, ay, H.az, 0, Math.PI * 2, true);
+      sh.holes.push(p); H.cy = cy; H.ay = ay;
+    });
+    const geo = new T.ExtrudeGeometry(sh, { depth: tN, bevelEnabled: false, curveSegments: 36 });
+    geo.applyMatrix4(new T.Matrix4().set(0, 0, 1, -tN / 2, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1));
+    scaleUV(geo, 1 / 0.8, 1 / 0.8);
+    const far = new T.Mesh(geo, side), near = new T.Mesh(geo, sideG); far.castShadow = true; far.receiveShadow = true;
+    piv.add(far); piv.add(near);
+    const cut = new T.MeshStandardMaterial({ map: this.hatchTex(s.holeMat), roughness: 0.8, metalness: 0.1, side: T.DoubleSide });
+    const cap = new T.Mesh(new T.BufferGeometry(), cut); cap.visible = false; cap.receiveShadow = true; piv.add(cap);
+    this.holed.push({ s, tN, len, hz, holes, cap, key: '' });
+    this.slabs.push({ s, obj: piv, base: piv.position.clone(), mats: [side, sideG] });
+  };
+  /** 在板 sl 的正面、沿板面距命中點 d（m）處貼焦痕；Rs 為半徑 */
+  R3D.prototype.addDecal = function (sl, d, Rs, t0, op, ramp, o) {
+    o = o || {};
+    const T = this.T, s = sl.s, piv = sl.obj, th = s.thS != null ? s.thS : s.theta;
+    const dx = s.p0 - piv.position.x, dy = -piv.position.y, yc = dx * Math.sin(th) + dy * Math.cos(th) + d;
+    const m = new T.Mesh(new T.PlaneGeometry(2, 2), new T.MeshBasicMaterial({ map: o.tex === 'hole' ? this.holeTex() : this.sootTex(), transparent: true, depthWrite: false, opacity: 0, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
+    const hx = Math.max(s.tN, 0.0015) / 2 + 0.0025;
+    m.rotation.y = o.back ? Math.PI / 2 : -Math.PI / 2; m.position.set(o.back ? hx : -hx, yc, 0); m.scale.set(Rs, o.ry || Rs / Math.max(Math.cos(th), 0.25), 1);
+    m.renderOrder = 3; m.visible = false; piv.add(m);
+    this.decals.push({ mesh: m, t0, op, ramp: ramp || 5e-4 });
+    return m;
+  };
+  /** 彈孔貼圖：黑色孔洞＋翻起的金屬唇＋熱變色環（快取共用）。孔洞佔半徑的 60% */
+  R3D.prototype.holeTex = function () {
+    if (this._holeT) return this._holeT;
+    const T = this.T, S = 256, cv = document.createElement('canvas'); cv.width = cv.height = S; const g = cv.getContext('2d'); const c = S / 2;
+    const gr = g.createRadialGradient(c, c, 0, c, c, c);
+    gr.addColorStop(0, 'rgba(0,0,0,1)'); gr.addColorStop(0.57, 'rgba(2,2,2,1)'); gr.addColorStop(0.6, 'rgba(70,58,46,1)'); gr.addColorStop(0.68, 'rgba(118,96,70,.95)');
+    gr.addColorStop(0.74, 'rgba(60,46,52,.8)'); gr.addColorStop(0.86, 'rgba(22,18,16,.45)'); gr.addColorStop(1, 'rgba(20,16,12,0)');
+    g.fillStyle = gr; g.fillRect(0, 0, S, S);
+    for (let i = 0; i < 26; i++) { const an = hash(i * 4.1 + 3) * Math.PI * 2, r0 = c * 0.6, r1 = c * (0.68 + 0.14 * hash(i * 2.3)); g.strokeStyle = `rgba(150,130,104,${0.25 + 0.35 * hash(i * 6.7)})`; g.lineWidth = 1 + 2 * hash(i * 1.9); g.beginPath(); g.moveTo(c + Math.cos(an) * r0, c + Math.sin(an) * r0); g.lineTo(c + Math.cos(an + 0.05) * r1, c + Math.sin(an + 0.05) * r1); g.stroke(); }
+    const tx = new T.CanvasTexture(cv); tx.encoding = T.sRGBEncoding; tx.__enc = true; tx.__shared = true; this._holeT = tx; return tx;
+  };
+  /** 焦黑貼圖：放射狀燒痕＋煙燻斑點（快取共用） */
+  R3D.prototype.sootTex = function () {
+    if (this._soot) return this._soot;
+    const T = this.T, S = 256, cv = document.createElement('canvas'); cv.width = cv.height = S; const g = cv.getContext('2d');
+    const gr = g.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2);
+    gr.addColorStop(0, 'rgba(4,3,3,1)'); gr.addColorStop(0.3, 'rgba(8,7,6,.94)'); gr.addColorStop(0.6, 'rgba(14,11,9,.62)'); gr.addColorStop(0.85, 'rgba(20,16,12,.22)'); gr.addColorStop(1, 'rgba(24,19,14,0)');
+    g.fillStyle = gr; g.fillRect(0, 0, S, S);
+    for (let i = 0; i < 70; i++) { const an = hash(i * 3.7) * Math.PI * 2, l = S * (0.2 + 0.28 * hash(i * 5.1)); g.strokeStyle = `rgba(10,8,6,${0.2 + 0.35 * hash(i * 9.1)})`; g.lineWidth = 1 + 3 * hash(i * 7.3); g.beginPath(); g.moveTo(S / 2 + Math.cos(an) * S * 0.06, S / 2 + Math.sin(an) * S * 0.06); g.lineTo(S / 2 + Math.cos(an) * l, S / 2 + Math.sin(an) * l); g.stroke(); }
+    for (let i = 0; i < 500; i++) { const an = hash(i * 1.3 + 2) * Math.PI * 2, r = S / 2 * Math.sqrt(hash(i * 2.9 + 1)) * 0.95; g.fillStyle = `rgba(8,6,5,${0.12 + 0.4 * hash(i * 4.4)})`; g.fillRect(S / 2 + Math.cos(an) * r, S / 2 + Math.sin(an) * r, 1 + 2 * hash(i), 1 + 2 * hash(i + 9)); }
+    const tx = new T.CanvasTexture(cv); tx.encoding = T.sRGBEncoding; tx.__enc = true; tx.__shared = true; this._soot = tx; return tx;
   };
   /** 依目前時間更新板面變形（彈孔、唇、隆起、花瓣、熱） */
   R3D.prototype.updateArmor = function (t) {
@@ -719,6 +920,18 @@
   R3D.prototype.updateCaps = function () {
     if (!this.plates) return;
     const T = this.T, c = (this.cutF || 0) * (this.cutSpan || 2.5);
+    (this.holed || []).forEach(H => {
+      const vis = !this.xray && Math.abs(c) < H.hz - 0.003; H.cap.visible = vis; if (!vis) return;
+      const key = c.toFixed(4); if (H.key === key) return; H.key = key;
+      let iv = [[-H.len / 2, H.len / 2]];
+      H.holes.forEach(h => {
+        if (Math.abs(c) >= h.az) return; const hy = h.sq ? h.ay : h.ay * Math.sqrt(1 - (c / h.az) * (c / h.az)); const a = h.cy - hy, b = h.cy + hy;
+        iv = iv.flatMap(([p, q]) => (b <= p || a >= q) ? [[p, q]] : [[p, a], [b, q]].filter(([u, v]) => v - u > 1e-5));
+      });
+      const shapes = iv.map(([a, b]) => { const sh = new T.Shape(); sh.moveTo(-H.tN / 2, a); sh.lineTo(H.tN / 2, a); sh.lineTo(H.tN / 2, b); sh.lineTo(-H.tN / 2, b); sh.closePath(); return sh; });
+      const geo = new T.ShapeGeometry(shapes); scaleUV(geo, 20, 20);
+      H.cap.geometry.dispose(); H.cap.geometry = geo; H.cap.position.z = c;
+    });
     this.plates.forEach(P => {
       const cap = P.cap; if (!cap) return;
       const vis = !this.xray && Math.abs(c) < P.hz - 0.003; cap.visible = vis; if (!vis) return;
@@ -1065,8 +1278,39 @@
     else if (mode === 'section') this.orbit = { th: 0, ph: 1.5, r: c.midR * 1.05, tgt: c.mid.clone() };
     else if (mode === 'inside') { const h = this.sc.hull; this.orbit = { th: Math.PI * 0.5 - 0.35, ph: 1.38, r: 0.01, tgt: new T.Vector3(h.bounds.x1 - 0.4, Math.min(1.3, h.bounds.y1 - 0.3), 0.4), inside: true }; }
     else if (mode === 'chase') this.orbit = { th: -1.25, ph: 1.32, r: 1.6, tgt: c.imp.clone(), chase: true };
+    else if (mode === 'cine') { this.orbit = this.cineOrbit(); this.userOrbit = false; return; }
     else this.orbit = { th: -0.7, ph: 1.1, r: c.midR, tgt: c.mid.clone() };
     this.userOrbit = true; void reset;
+  };
+  /* 電影鏡頭：依劇情進度 s（0 飛行、1 撞擊、2 後效開始、3 冷卻開始、4 結束）沿關鍵影格以 Catmull-Rom 平滑移動
+     [s, 方位角 th, 仰角 ph, 距離（對數內插：0＝撞擊特寫距離、1＝全車距離）, 目標（0＝命中點、1＝全車中心）] */
+  const CINE = [
+    [0.0, -2.45, 1.2, 0.5, 0, 0], [0.85, -2.15, 1.26, 0.22, 0, 0], [1.0, -2.0, 1.28, 0.12, 0, 0], [1.55, -1.5, 1.25, 0.06, 0, 0],
+    [2.0, -0.9, 1.22, 0.14, 0.06, 0], [2.5, -0.45, 1.25, 0.45, 0.5, 0], [3.0, -0.18, 1.2, 0.78, 0.92, 0], [3.5, -0.95, 1.12, 1.05, 1, 0.4],
+    [4.0, -2.25, 1.14, 1.32, 1, 1.5], [5.0, -2.6, 1.1, 1.36, 1, 1.6]
+  ];
+  R3D.prototype.cineS = function () {
+    const st = this.state || {}, pu = clamp(st.pu || 0, 0, 1), fz = !!st.fz;
+    switch (st.phase) {
+      case 'approach': return pu * (fz ? 0.6 : 1);
+      case 'fuze': return 0.6 + 0.4 * pu;
+      case 'pen': return 1 + pu;
+      case 'behind': return 2 + pu;
+      case 'cool': return 3 + pu;
+      default: return 4;
+    }
+  };
+  R3D.prototype.cineOrbit = function () {
+    const T = this.T, c = this.camTargets(), s = this.cineS();
+    let i = 0; while (i < CINE.length - 2 && s > CINE[i + 1][0]) i++;
+    const k0 = CINE[Math.max(0, i - 1)], k1 = CINE[i], k2 = CINE[i + 1], k3 = CINE[Math.min(CINE.length - 1, i + 2)];
+    const u = clamp((s - k1[0]) / ((k2[0] - k1[0]) || 1), 0, 1), u2 = u * u, u3 = u2 * u;
+    const cr = j => 0.5 * ((2 * k1[j]) + (-k0[j] + k2[j]) * u + (2 * k0[j] - 5 * k1[j] + 4 * k2[j] - k3[j]) * u2 + (-k0[j] + 3 * k1[j] - 3 * k2[j] + k3[j]) * u3);
+    const beh = this.sc.beh || {}, big = !!(beh.cookoff || beh.fuelFire || (beh.modules || []).some(m => m.isolated && m.ignited));
+    const rk = cr(3) * (big ? 1 : 0.86), f = clamp(cr(4), 0, 1), lift = Math.max(0, cr(5)) * (big ? 1 : 0.2);
+    const r = Math.exp(lerp(Math.log(c.impR), Math.log(c.midR), rk));
+    const tgt = c.imp.clone().lerp(c.mid, f); tgt.y += lift;
+    return { th: cr(1), ph: clamp(cr(2), 0.2, 1.6), r, tgt, cine: true, s };
   };
   R3D.prototype.updateCam = function () {
     const T = this.T, cam = this.camera;
@@ -1075,14 +1319,22 @@
       const tgt = c.imp.clone().lerp(c.mid, f); const r = lerp(c.impR, c.midR, f);
       this.orbit = { th: lerp(-1.32, -0.62, f), ph: lerp(1.4, 1.08, f), r, tgt };
     }
+    if (this.camMode === 'cine' && !this.userOrbit) this.orbit = this.cineOrbit();
     // 撞擊特寫時砲管會擋住鏡頭：暫時隱藏
-    const hideB = (this.camMode === 'auto' && (this.state.focus || 0) < 0.4) || this.camMode === 'impact' || this.camMode === 'chase';
+    const hideB = (this.camMode === 'auto' && (this.state.focus || 0) < 0.4) || this.camMode === 'impact' || this.camMode === 'chase' || (this.camMode === 'cine' && this.orbit && this.orbit.cine && this.orbit.s < 1.8);
     if (this.barrel) this.barrel.visible = !hideB; if (this.barrel2) this.barrel2.visible = !hideB;
     const o = this.orbit;
     if (o.inside) { cam.position.copy(o.tgt); cam.lookAt(new T.Vector3(0, this.sc.hull.hitY, 0)); return; }
     if (o.chase && this.proj) { const wp = new T.Vector3(); this.proj.getWorldPosition(wp); o.tgt.copy(wp).add(new T.Vector3(0.3, 0, 0)); }
     cam.position.set(o.tgt.x + o.r * Math.sin(o.ph) * Math.sin(o.th), o.tgt.y + o.r * Math.cos(o.ph), o.tgt.z + o.r * Math.sin(o.ph) * Math.cos(o.th));
     cam.lookAt(o.tgt);
+    // 電影鏡頭的震動：撞擊瞬間與殉爆
+    if (o.cine) {
+      const beh = this.sc.beh, t = this.state.t || 0; let a = 0;
+      if (o.s >= 1 && o.s < 1.22) a = 0.016 * (1 - (o.s - 1) / 0.22);
+      if (beh && beh.cookoff && t >= beh.cookoff.tBoom && t < beh.cookoff.tBoom + 1.2) a = Math.max(a, 0.03 * (1 - (t - beh.cookoff.tBoom) / 1.2));
+      if (a > 0) { const n = performance.now() * 0.05; cam.position.x += a * o.r * (hash(Math.floor(n)) - 0.5); cam.position.y += a * o.r * (hash(Math.floor(n) + 7) - 0.5); }
+    }
   };
   R3D.prototype.bindPointer = function () {
     const cv = this.cv; const T = this.T;
@@ -1201,10 +1453,11 @@
     this.updateModules(t, behind);
     this.updateBehind(t, behind);
     this.updateEnv(t);
+    this.updateExtFx(t);
     this.updateCam();
     if (this.composer && this.useBloom !== false) { this.bloom.strength = this.xray ? 0.35 : 0.7; this.composer.render(); } else this.renderer.render(this.scene, this.camera);
   };
-  R3D.prototype.firstFace = function () { const res = this.sc.res; return res.subs.find(s => s.kind === 'mat' || (s.kind === 'slat' && res.verdict === 'slat')); };
+  R3D.prototype.firstFace = function () { const res = this.sc.res; return res.subs.find(s => s.kind === 'mat' || s.wall || (s.kind === 'slat' && res.verdict === 'slat')); };
   R3D.prototype.updateProjectile = function (t, ph, behind) {
     const T = this.T, sc = this.sc, res = sc.res, a = sc.ammo, geo = sc.geo, seq = sc.seq || {}; if (!geo) { this.proj.visible = false; return; }
     const R2 = root.Render2D.prototype; const helper = Object.assign(Object.create(R2), { sc, state: this.state, pEnd: this.pEnd, cam: { k: 1 } });
@@ -1340,7 +1593,7 @@
   };
   R3D.prototype.updateJet = function (t) {
     const T = this.T, res = this.sc.res, a = this.sc.ammo, J = res.jet; const m = new T.Matrix4(); const q = new T.Quaternion(); const s = new T.Vector3(); const p = new T.Vector3();
-    let fi = 0; while (fi < res.subs.length && res.subs[fi].kind !== 'mat') fi++;
+    let fi = 0; while (fi < res.subs.length && res.subs[fi].kind !== 'mat' && !res.subs[fi].wall) fi++;
     const p0 = res.subs[fi] ? res.subs[fi].p0 : 0; const S = res.standoff;
     const dv = (J.J.V0 - J.J.Vt) / 320; const CD = a.CD / 1000;
     let n = 0;
@@ -1380,7 +1633,7 @@
     const R2 = root.Render2D.prototype; const helper = Object.assign(Object.create(R2), { sc: this.sc, state: this.state });
     const T = this.T; let nf = 0;
     (this.mods || []).forEach((M, i) => {
-      const st = behind ? R2.modState.call(helper, M.m, t) : { s: 0, fire: 0 };
+      const st = behind || M.m.prior ? R2.modState.call(helper, M.m, t) : { s: 0, fire: 0 };
       const c = st.s === 2 ? 0xf0484a : st.s === 1 ? 0xf2b33d : 0x7f9db3;
       if (M._s !== st.s) { M._s = st.s; M.edges.material.color.set(c).convertSRGBToLinear(); M.xb.material.color.set(c).convertSRGBToLinear(); M.xb.material.opacity = st.s ? 0.3 : 0.12; }
       if (st.fire && M.g.visible) {
@@ -1402,7 +1655,7 @@
     let nf = 0;
     const R2 = root.Render2D.prototype; const helper = Object.assign(Object.create(R2), { sc, state: this.state });
     (this.crew || []).forEach((g, i) => {
-      const sev = active ? R2.crewSev.call(helper, i, t) : 0;
+      const sev = active || (beh && beh.crew[i] && beh.crew[i].prior) ? R2.crewSev.call(helper, i, t) : 0;
       if (g.userData.sev !== sev) {
         g.userData.sev = sev;
         const col = sev ? root.SEV_COLORS[sev] : root.CREW_COLORS[i % root.CREW_COLORS.length];
@@ -1494,6 +1747,90 @@
     } else this.air.geometry.setDrawRange(0, 0);
   };
 
+  /* ===================== 車外損傷：殉爆掀飛艙蓋與火柱、尾艙洩壓板噴焰、彈孔冒煙 ===================== */
+  R3D.prototype.buildExtFx = function () {
+    const T = this.T;
+    const fl = this.radialTex('flame', [[0, 'rgba(255,236,170,1)'], [0.35, 'rgba(255,150,50,.8)'], [1, 'rgba(255,60,10,0)']]);
+    const sm = this.radialTex('smokeL', [[0, 'rgba(160,156,150,.9)'], [0.55, 'rgba(128,124,120,.5)'], [1, 'rgba(100,100,100,0)']]);
+    this.xFlame = []; this.xSmoke = [];
+    for (let i = 0; i < 72; i++) { const s = new T.Sprite(new T.SpriteMaterial({ map: fl, blending: T.AdditiveBlending, depthWrite: false, transparent: true })); s.visible = false; this.world.add(s); this.xFlame.push(s); }
+    for (let i = 0; i < 56; i++) { const s = new T.Sprite(new T.SpriteMaterial({ map: sm, depthWrite: false, transparent: true, color: 0xffffff })); s.visible = false; s.renderOrder = 6; this.world.add(s); this.xSmoke.push(s); }
+    this.xLight = new T.PointLight(0xff8a3a, 0, 10, 2); this.world.add(this.xLight);
+    const keep = m => { m.userData.p0 = m.position.clone(); m.userData.r0 = m.rotation.clone(); };
+    (this.hatches || []).forEach(h => h.meshes.forEach(keep)); (this.blowPanels || []).forEach(p => p.meshes.forEach(keep));
+  };
+  R3D.prototype.updateExtFx = function (t) {
+    if (!this.xFlame) return;
+    const sc = this.sc, beh = sc.beh || {}, res = sc.res, xr = this.xray;
+    (this.decals || []).forEach(d => { const a = xr ? 0 : (t >= d.t0 ? d.op * clamp((t - d.t0) / d.ramp, 0, 1) : 0); d.mesh.visible = a > 0.004; d.mesh.material.opacity = a; });
+    let nf = 0, ns = 0, light = 0; const lp = [0, 0, 0];
+    const F = this.xFlame, Sm = this.xSmoke;
+    const flame = (x, y, z, s, a, sy) => { if (nf >= F.length || a <= 0.01) return; const p = F[nf++]; p.visible = true; p.position.set(x, y, z); p.scale.set(s, s * (sy || 1.6), 1); p.material.opacity = Math.min(1, a); };
+    const smoke = (x, y, z, s, a, warm) => { if (ns >= Sm.length || a <= 0.01) return; const p = Sm[ns++]; p.visible = true; p.position.set(x, y, z); p.scale.set(s, s, 1); p.material.opacity = Math.min(0.9, a); const w = clamp(warm || 0, 0, 1); p.material.color.setRGB(0.55 + 0.45 * w, 0.55 + 0.2 * w, 0.55); };
+    const gy = this.ground ? this.ground.position.y + 0.03 : 0;
+    /** 拋飛：v 初速、落地後停住 */
+    const toss = (meshes, i, dt, v0, side) => meshes.forEach(m => {
+      if (!m.userData.p0) return;
+      if (dt <= 0 || xr) { m.position.copy(m.userData.p0); m.rotation.copy(m.userData.r0); return; }
+      const vy = v0 * (0.7 + 0.6 * hash(i * 7 + 1)), vx = (hash(i * 7 + 2) - 0.5) * v0 * 0.35, vz = (hash(i * 7 + 3) - 0.5) * v0 * 0.3 + side * v0 * 0.12;
+      const h0 = m.userData.p0.y - gy, tl = (vy + Math.sqrt(vy * vy + 19.6 * Math.max(0, h0))) / 9.8, tt = Math.min(dt, tl);
+      m.position.set(m.userData.p0.x + vx * tt, Math.max(gy, m.userData.p0.y + vy * tt - 4.9 * tt * tt), m.userData.p0.z + vz * tt);
+      m.rotation.set(m.userData.r0.x + tt * (5 + 9 * hash(i + 11)), m.userData.r0.y + tt * 2 * hash(i + 5), m.userData.r0.z + tt * 6 * (hash(i + 3) - 0.5));
+    });
+    /** 火柱：自 (x, y0, z) 向上，高度 H */
+    const column = (x, y0, z, H, N, seed, w) => {
+      for (let k = 0; k < N; k++) {
+        const f = (k + ((t * (2.6 + hash(seed + k)) + hash(seed * 3 + k)) % 1)) / N;
+        const wob = Math.sin(t * 9 + k * 1.7 + seed) * 0.08 * f;
+        flame(x + wob + f * 0.25, y0 + f * H, z + Math.cos(t * 7 + k + seed) * 0.06 * f, (w || 0.4) * (0.6 + 1.3 * f) * Math.sqrt(Math.max(H, 0.3) / 3), (1 - f) * 0.95, 1.4);
+      }
+    };
+    /** 煙柱：自 (x, y0, z) 升起並被風吹向車尾 */
+    const plume = (x, y0, z, Hm, N, a0, seed, w, fire) => {
+      for (let k = 0; k < N; k++) {
+        const age = ((t * 0.11 + k / N + hash(seed + k) * 0.05) % 1);
+        smoke(x + age * age * 4 + (hash(seed + k * 3) - 0.5) * 0.4, y0 + age * Hm, z + (hash(seed + k * 5) - 0.5) * (0.4 + age * 2), (w || 0.9) * (0.7 + age * 5.5), a0 * Math.min(1, age * 6) * (1 - age), fire ? 1 - age * 5 : 0);
+      }
+    };
+    const ck = beh.cookoff, dB = ck ? t - ck.tBoom : -1;
+    const yTop = this.turretTop || (sc.hull.bounds.y1 + 0.1);
+    // 殉爆：艙蓋掀飛、每個艙口噴出火柱、大煙柱
+    (this.hatches || []).forEach((h, i) => toss(h.meshes, i, ck ? dB : -1, 9, Math.sign(h.z) || 1));
+    if (ck && dB > 0 && !xr) {
+      const H = 3.4 * clamp(dB / 0.12, 0, 1) * (dB < 4 ? 1 : Math.max(0.3, 1 - (dB - 4) / 14));
+      (this.hatches || []).slice(0, 4).forEach((h, i) => { column(h.x, h.yo + 0.05, h.z, H, 12, i * 17 + 3, 0.42); lp[0] += h.x; lp[1] += h.yo + H * 0.4; lp[2] += h.z; light++; });
+      if (!this.hatches || !this.hatches.length) { const b = sc.hull.bounds; column((b.x0 + b.x1) / 2, yTop, 0, H, 14, 5, 0.5); lp[0] = (b.x0 + b.x1) / 2; lp[1] = yTop + 1; light = 1; }
+      plume(this.turretX ? (this.turretX[0] + this.turretX[1]) / 2 : (sc.hull.bounds.x0 + sc.hull.bounds.x1) / 2, yTop + 0.4, 0, 14, 30, 0.62 * clamp(dB / 0.6, 0, 1), 41, 1.0, true);
+    } else if (beh.fuelFire && t > beh.fuelFire.t + 0.3 && !xr) {
+      const d = t - beh.fuelFire.t; const h = (this.hatches || [])[0];
+      plume(h ? h.x : (sc.hull.bounds.x0 + sc.hull.bounds.x1) / 2, (h ? h.yo : yTop) + 0.1, h ? h.z : 0, 9, 22, 0.4 * clamp(d / 3, 0, 1), 61, 0.7);
+    }
+    // 隔離彈艙引燃：洩壓板向上掀開、火焰朝上噴出，乘員艙不受波及
+    (beh.modules || []).forEach((m, mi) => {
+      const panels = (this.blowPanels || []).filter(p => p.id === m.id); if (!panels.length) return;
+      const ign = m.isolated && m.ignited && m.tHit != null; const d = ign ? t - (m.tHit + 0.015) : -1;
+      panels.forEach(p => toss(p.meshes, mi * 5 + p.k, d, 7, Math.sign(p.z) || 1));
+      if (ign && d > 0 && !xr) {
+        const H = 4.2 * clamp(d / 0.1, 0, 1) * (d < 2.5 ? 1 : Math.max(0.12, 1 - (d - 2.5) / 6));
+        panels.forEach((p, k) => column(p.x, p.y, p.z, H, 9, 90 + k * 13, 0.36));
+        lp[0] += panels[0].x; lp[1] += panels[0].y + H * 0.4; lp[2] += panels[0].z; light++;
+        plume(panels[0].x, panels[0].y + 0.3, 0, 10, 16, 0.5 * clamp(d / 0.8, 0, 1), 77, 0.8, d < 3);
+      }
+    });
+    // 貫穿後彈孔冒煙
+    if (!xr && /perforated|scab/.test(res.verdict) && t > (sc.tPen1 || 0) + 0.04 && ns < Sm.length - 8) {
+      let i0 = 0; while (i0 < res.subs.length && res.subs[i0].kind !== 'mat' && !res.subs[i0].wall) i0++;
+      const p0 = res.subs[i0] ? res.subs[i0].p0 : 0; const T = this.T;
+      const hp = new T.Vector3(p0, 0, 0).applyMatrix4(this.shotIn.matrixWorld);
+      const a0 = 0.32 * clamp((t - (sc.tPen1 || 0) - 0.04) / 0.5, 0, 1);
+      for (let k = 0; k < 8; k++) { const age = ((t * 0.35 + k / 8) % 1); smoke(hp.x - 0.08 - age * 0.35, hp.y + age * 1.6, hp.z + (hash(k) - 0.5) * 0.2 * age, 0.12 + age * 0.9, a0 * (1 - age)); }
+    }
+    for (let j = nf; j < F.length; j++) F[j].visible = false;
+    for (let j = ns; j < Sm.length; j++) Sm[j].visible = false;
+    if (light) { this.xLight.position.set(lp[0] / light, lp[1] / light, lp[2] / light); this.xLight.intensity = 14 * (0.8 + 0.2 * hash(Math.floor(performance.now() / 50))); }
+    else this.xLight.intensity = 0;
+  };
+
   /* ===================== 測試環境與場景影響 ===================== */
   /** 切換測試環境：天空、霧、地面、光線，以及雪、星空、岩石、街道等場景物件 */
   R3D.prototype.setEnv = function (E) {
@@ -1580,7 +1917,7 @@
     if (!this.dust) return;
     const xr = this.xray; const hull = sc.hull, bx = hull ? (hull.bounds.x0 + hull.bounds.x1) / 2 : 1;
     // 命中點（世界座標）
-    let i0 = 0; while (i0 < res.subs.length && res.subs[i0].kind !== 'mat') i0++;
+    let i0 = 0; while (i0 < res.subs.length && res.subs[i0].kind !== 'mat' && !res.subs[i0].wall) i0++;
     const p0 = res.subs[i0] ? res.subs[i0].p0 : 0;
     this.shotIn.updateMatrixWorld(true); const hit = new T.Vector3(p0, 0, 0).applyMatrix4(this.shotIn.matrixWorld);
     // 事件：大爆炸（殉爆、離譜彈種）、起火

@@ -325,7 +325,7 @@
     let fi = 0; while (fi < subs.length && subs[fi].kind !== 'mat' && subs[fi].kind !== 'slat') fi++;
     seq.firstP = subs[fi] ? subs[fi].p0 : 0;
     if (res.cls === 'CE') {
-      let mi = 0; while (mi < subs.length && subs[mi].kind !== 'mat') mi++;
+      let mi = 0; while (mi < subs.length && subs[mi].kind !== 'mat' && !subs[mi].wall) mi++;
       const p0 = subs[mi] ? subs[mi].p0 : 0; seq.p0 = p0;
       const CD = a.CD / 1000;
       const ch = geo && geo.charge ? (geo.charge.x0 - geo.charge.x1) : 1.25 * CD;
